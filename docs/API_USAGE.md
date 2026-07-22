@@ -1,0 +1,431 @@
+# SAM 3 API 사용 안내
+
+이 문서는 `sam3_api.main:app`에 실제로 연결된 API만 실행 가능한 것으로
+설명한다. `SAM3_SERVICE_MODE=image`(기본)는 image route만, `video`는 video
+route만, `all`은 둘 다 노출한다. GPU worker가 준비되기 전에는 추론을 보내지
+말고 `/health/ready`가 `200`인지 먼저 확인한다.
+
+인증, 사용자별 권한, 외부 URL 입력, MCP/agent adapter는 제공하지 않는다.
+사설 ingress 또는 network policy 뒤에서 운영하고, session ID를 권한 토큰으로
+취급하지 않는다.
+
+## OpenAPI와 기동
+
+프로젝트 루트에서 로컬 자산과 CUDA가 보이는 환경으로 서버를 시작한다.
+
+```bash
+uv run uvicorn sam3_api.main:app --host 0.0.0.0 --port 8000
+```
+
+FastAPI는 실제 route/schema로 다음 문서를 자동 생성한다.
+
+| 경로 | 용도 |
+|---|---|
+| `GET /openapi.json` | client generator와 코딩 에이전트가 읽는 기계용 API 계약 |
+| `GET /docs` | Swagger UI |
+| `GET /health/live` | 모델 load 여부와 무관한 process 생존 확인 |
+| `GET /health/ready` | CUDA·자산·model load·warm-up·복구를 반영한 신규 요청 허용 여부 |
+| `GET /v1/runtime` | 실행 profile, revision, capability, queue/session/upload 한도 |
+| `GET /metrics` | Prometheus text exposition |
+
+```bash
+BASE_URL=http://127.0.0.1:8000
+curl -sS "$BASE_URL/health/live"
+curl -i "$BASE_URL/health/ready"
+curl -sS "$BASE_URL/openapi.json"
+```
+
+`/health/live`가 `200`이어도 `/health/ready`는 startup 또는 GPU 복구 중
+`503`일 수 있다. 새 추론 요청은 readiness가 `200`이 된 뒤에만 보낸다.
+ASGI lifespan은 HTTP worker를 먼저 열고 local checkpoint load/warm-up을
+관리되는 background task에서 수행하므로, 긴 model startup 중에도 liveness와
+OpenAPI는 응답한다.
+
+## 이미지 API (`image` 또는 `all` profile)
+
+기본 앱은 다음 image route를 application service에 연결한다.
+
+| 메서드 | 경로 | 입력 | 결과 |
+|---|---|---|---|
+| `POST` | `/v1/images/segmentations` | multipart `image`, `request_json` | `items` 하나를 담은 일회성 결과 |
+| `POST` | `/v1/image-batches/segmentations` | 반복 `images`, JSON 배열 `requests_json` | 입력 순서를 보존한 `items` 배열 |
+| `POST` | `/v1/images/sessions` | multipart `image` | embedding cache를 가진 numeric session 생성 |
+| `GET` | `/v1/images/sessions/{session_id}` | path | 이미지 크기·생성/만료 시각 |
+| `POST` | `/v1/images/sessions/{session_id}/prompts` | JSON `ImagePromptRequest` | 캐시된 이미지의 결과 갱신 |
+| `DELETE` | `/v1/images/sessions/{session_id}` | path | session/GPU·CPU cache 제거 (`204`) |
+
+현재 image session의 전체 prompt 상태만 지우는 별도 `DELETE .../prompts`
+route는 없다. 후보와 embedding을 모두 버릴 때는 session을 삭제하고 새로
+생성한다.
+
+### 프롬프트와 좌표
+
+모든 point와 box는 **원본 이미지의 0-indexed pixel** 좌표다. 서버가 모델
+내부의 resize/normalized 좌표로 바꾼다. box는 `xyxy`이고 `x1 > x0`,
+`y1 > y0`이어야 한다. point `label`은 foreground가 `1`, background가
+`0`이다.
+
+`ImagePromptRequest.mode`는 의도를 명시한다.
+
+| `mode` | 의미 | 허용되는 핵심 prompt |
+|---|---|---|
+| `concept` (기본값) | SAM 3 detector의 텍스트/양성·음성 box 개념 분할 | `text`, `positive_boxes`, `negative_boxes` |
+| `interactive` | static interactive SAM을 강제 | point, 양성 box 하나, 이전 mask/candidate |
+
+point 또는 `previous_mask`가 있으면 `mode` 기본값이어도 static interactive
+경로가 선택된다. 반면 일회성 positive-box-only static SAM을 의도할 때는
+`"mode": "interactive"`를 반드시 넣는다. session에서 text가 없고 negative
+box가 없는 양성 box 하나는 interactive로 해석될 수 있으므로, client는
+혼동을 피하기 위해 interactive mode를 명시하는 것이 좋다.
+
+interactive 요청에는 text나 negative box를 섞을 수 없고, positive box는
+하나만 허용된다. `multimask_output` 기본값은 `true`이며 static interactive
+후보를 여러 개 반환한다. concept 분할은 이 옵션을 사용하지 않는다.
+
+### 일회성 concept 분할
+
+일회성 요청은 파일 `image`와 JSON 문자열 `request_json`을 같은 multipart
+body에 넣는다.
+
+```bash
+curl -sS "$BASE_URL/v1/images/segmentations" \
+  -F 'image=@./example.jpg;type=image/jpeg' \
+  -F 'request_json={"mode":"concept","text":"person","positive_boxes":[{"xyxy":[100,80,420,680]}],"confidence_threshold":0.5}'
+```
+
+응답은 파일 수와 무관하게 `items` 배열을 쓴다.
+
+```json
+{
+  "items": [
+    {
+      "original_width": 1280,
+      "original_height": 720,
+      "candidates": [
+        {
+          "score": 0.91,
+          "box_xyxy": [102.0, 82.0, 419.0, 679.0],
+          "mask": {"size": [720, 1280], "counts": "..."},
+          "candidate_id": null
+        }
+      ]
+    }
+  ]
+}
+```
+
+배치는 `images` file part를 반복하고, 대응하는 요청을 `requests_json` JSON
+배열에 같은 순서로 넣는다. 두 길이가 다르면 `422`다.
+한 batch는 `SAM3_MAX_IMAGE_BATCH_ITEMS`(기본 `8`)와
+`SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`(기본 `64 MiB`)를 모두 만족해야 하며,
+각 파일은 별도로 `SAM3_MAX_UPLOAD_BYTES` 이하이어야 한다. count/aggregate
+초과는 model 호출 전에 `413`으로 거절된다. 승인된 batch는 기존처럼 입력
+순서를 보존하고 모든 payload 검사가 끝난 뒤 처리한다.
+
+```bash
+curl -sS "$BASE_URL/v1/image-batches/segmentations" \
+  -F 'images=@./one.jpg' \
+  -F 'images=@./two.jpg' \
+  -F 'requests_json=[{"mode":"concept","text":"cat"},{"mode":"concept","text":"dog"}]'
+```
+
+Python client에서는 server dependency와 무관한 client-side `requests`를
+사용할 수 있다.
+
+```python
+import json
+from pathlib import Path
+
+import requests
+
+with Path("example.jpg").open("rb") as image:
+    response = requests.post(
+        "http://127.0.0.1:8000/v1/images/segmentations",
+        files={"image": ("example.jpg", image, "image/jpeg")},
+        data={"request_json": json.dumps({"mode": "concept", "text": "person"})},
+        timeout=120,
+    )
+response.raise_for_status()
+print(response.json()["items"][0]["candidates"])
+```
+
+일회성 static interactive 요청도 같은 endpoint를 쓰되 `mode`를 명시한다.
+session이 없으므로 반환 candidate를 다음 요청의 `candidate_id`로 재사용할 수는
+없고, 필요하면 portable RLE를 `previous_mask.rle`로 보낸다.
+
+```bash
+curl -sS "$BASE_URL/v1/images/segmentations" \
+  -F 'image=@./example.jpg;type=image/jpeg' \
+  -F 'request_json={"mode":"interactive","points":[{"x":250,"y":330,"label":1}],"multimask_output":false}'
+```
+
+### Numeric image session과 static interactive 반복
+
+session ID는 UUID가 아닌 양의 signed-64-bit JSON 정수다. 각 worker의 각
+session store가 `1`부터 순차 발급하므로, image와 video의 ID 공간은 별개이며
+재시작 후 번호가 다시 사용될 수 있다. 큰 숫자를 배열 index로 쓰거나 의미를
+추론하지 말고, resource path 안에서만 opaque ID로 보관한다. process/container가
+재시작되면 session과 candidate ID는 복원되지 않는다.
+
+먼저 이미지를 올려 embedding cache를 만든다.
+
+```bash
+curl -sS "$BASE_URL/v1/images/sessions" \
+  -F 'image=@./example.jpg;type=image/jpeg'
+```
+
+응답의 `session_id`를 사용해 click/box를 반복 적용한다.
+
+```bash
+SESSION_ID=123456789
+
+curl -sS "$BASE_URL/v1/images/sessions/$SESSION_ID/prompts" \
+  -H 'content-type: application/json' \
+  --data '{
+    "mode": "interactive",
+    "points": [
+      {"x": 250, "y": 330, "label": 1},
+      {"x": 130, "y": 90, "label": 0}
+    ],
+    "multimask_output": true
+  }'
+```
+
+text-free static box refinement도 같은 route를 쓴다.
+
+```json
+{
+  "mode": "interactive",
+  "positive_boxes": [{"xyxy": [100, 80, 420, 680]}],
+  "multimask_output": false
+}
+```
+
+static interactive session 결과의 각 candidate에는 session-local
+`candidate_id`가 붙을 수 있다. 다음 요청에서 이 ID를 이전 low-resolution
+logit으로 사용해 refinement한다.
+
+```bash
+curl -sS "$BASE_URL/v1/images/sessions/$SESSION_ID/prompts" \
+  -H 'content-type: application/json' \
+  --data '{
+    "mode": "interactive",
+    "points": [{"x": 255, "y": 335, "label": 1}],
+    "previous_mask": {"candidate_id": "1"},
+    "multimask_output": false
+  }'
+```
+
+candidate ID는 image session에서만 유효하다. 일회성 요청에는 portable RLE
+이전 mask만 사용한다. RLE `size`는 반드시 해당 원본 이미지의
+`[height, width]`와 일치해야 하며, RLE가 함께 있으면 candidate ID보다 RLE가
+우선한다.
+
+```json
+{
+  "mode": "interactive",
+  "points": [{"x": 255, "y": 335, "label": 1}],
+  "previous_mask": {"rle": {"size": [720, 1280], "counts": "..."}}
+}
+```
+
+session은 TTL과 capacity의 영향을 받는다. 끝났으면 즉시 삭제한다.
+
+```bash
+curl -i -X DELETE "$BASE_URL/v1/images/sessions/$SESSION_ID"
+```
+
+### RLE 결과
+
+mask는 dense boolean array나 base64 image가 아니라 compressed COCO RLE이다.
+`size`는 `[height, width]`, `counts`는 COCO compact string이다. RLE pixel
+순서는 COCO 호환 column-major 규칙이므로 client decoder도 COCO RLE 규칙을
+사용해야 한다.
+
+## 오류와 복구
+
+Pydantic request validation과 multipart parsing 오류는 FastAPI 기본
+`{"detail": ...}` body를 쓴다. 도메인 오류는 다음 형태다.
+
+```json
+{
+  "error": {
+    "code": "session_not_found",
+    "message": "...",
+    "retryable": false
+  }
+}
+```
+
+| 상황 | 일반 status | client 동작 |
+|---|---:|---|
+| 잘못된 prompt/이미지 decode/좌표 | `422` | 입력을 고쳐 새 요청 |
+| multipart 파일·batch count·batch aggregate 한도 초과 | `413` | 파일/배치 크기를 줄여 새 요청 |
+| session 없음·만료·재시작 후 ID | `404` | 입력을 다시 올려 새 session 생성 |
+| 같은 video session의 활성 propagation과 충돌하는 변경 | `409` | stream 종료/취소 후 재시도 |
+| bounded GPU queue 거절 | `429` | backoff 후 새 요청 |
+| 모델 startup 중 또는 GPU 복구 중 | `503` | `/health/ready`가 `200`이 된 뒤 재시도 |
+
+`retryable: true`인 `503`에는 `Retry-After` header가 포함될 수 있다.
+복구 불가능한 CUDA context는 process를 non-zero로 종료하도록 분류하며,
+orchestrator가 새 process를 시작한다. 이 경우 session, candidate ID, 진행 중
+요청은 의도적으로 복원되지 않는다.
+
+## 비디오 API (`video` 또는 `all` profile)
+
+`video` profile은 local `sam3.pt`의 detector, 148-key static SAM head, 161-key
+temporal memory core를 strict-load한 native tracker를 기동한다. `all` profile은
+이 graph를 image 경로와 공유해 detector/head를 두 번 올리지 않고, 모든 GPU
+작업은 하나의 serialized queue를 공유한다. route와 OpenAPI는 profile에 따라
+실제 mount되므로, `image` worker의 `/openapi.json`에는 아래 video route가 없다.
+
+```bash
+SAM3_SERVICE_MODE=video \
+  uv run uvicorn sam3_api.main:app --host 0.0.0.0 --port 8000
+# Use SAM3_SERVICE_MODE=all when one worker must expose both route groups.
+```
+
+| 메서드 | 경로 | 입력 | 결과 |
+|---|---|---|---|
+| `POST` | `/v1/videos/sessions` | multipart `video` | staged/decode된 numeric video session (`201`) |
+| `GET` | `/v1/videos/sessions/{session_id}` | path | 입력 메타데이터와 active propagation 상태 |
+| `POST` | `/v1/videos/sessions/{session_id}/prompts` | JSON `VideoPromptRequest` | frame-local object의 즉시 mask/RLE 결과 |
+| `POST` | `/v1/videos/sessions/{session_id}/propagations` | JSON `VideoPropagationRequest` | frame당 한 줄인 `application/x-ndjson` stream |
+| `DELETE` | `/v1/videos/sessions/{session_id}/propagations` | path | 해당 session의 active propagation 취소 (`204`) |
+| `DELETE` | `/v1/videos/sessions/{session_id}/objects/{object_id}` | path | 한 tracked object 제거 (`204`) |
+| `POST` | `/v1/videos/sessions/{session_id}/reset` | path | decoded input은 유지하고 prompt/tracker state 초기화 |
+| `DELETE` | `/v1/videos/sessions/{session_id}` | path | session, tracker state, staged input 정리 (`204`) |
+
+### Video session, prompt, propagation
+
+video session ID도 worker-local 순차 양의 signed-64-bit 정수다. object ID는
+video session 안에서만 `1`부터 순차 발급된다. 둘 다 인증 정보나 전역 ID가
+아니며, restart/OOM cleanup 후 복원되지 않는다.
+
+한 video session의 persistent tracked object 수는
+`SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`(기본 `16`)로 제한된다. 새 object prompt가
+이 한도를 넘으면 native temporal memory를 할당하기 전에 retryable `429`로
+거절된다. 기존 object의 refinement, object 삭제, 또는 session reset은 새
+object quota를 소모하지 않거나 해제한다.
+
+모든 video point와 box는 해당 **원본 source frame의 0-indexed pixel** 좌표다.
+`frame_index`도 0-indexed다. prompt에는 text, positive/negative box, point 중
+하나 이상이 필요하다. point `label`은 foreground `1`, background `0`이다.
+
+```bash
+BASE_URL=http://127.0.0.1:8000
+
+curl -sS "$BASE_URL/v1/videos/sessions" \
+  -F 'video=@./clip.mp4;type=video/mp4'
+
+# Example response contains {"session_id": 1, ...}.
+VIDEO_SESSION_ID=1
+
+curl -sS "$BASE_URL/v1/videos/sessions/$VIDEO_SESSION_ID/prompts" \
+  -H 'content-type: application/json' \
+  --data '{
+    "frame_index": 0,
+    "text": "person",
+    "points": [{"x": 320, "y": 240, "label": 1}]
+  }'
+
+# The prompt response contains object.object_id (for example 1).
+curl -N -sS "$BASE_URL/v1/videos/sessions/$VIDEO_SESSION_ID/propagations" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/x-ndjson' \
+  --data '{"direction":"both","object_ids":[1]}'
+
+curl -i -X DELETE "$BASE_URL/v1/videos/sessions/$VIDEO_SESSION_ID"
+```
+
+Each stream line has this shape; `objects` may be empty when no selected object
+is present on an emitted frame.
+
+```json
+{"frame_index":0,"objects":[{"object_id":1,"score":0.91,"box_xyxy":[100.0,80.0,420.0,680.0],"mask":{"size":[720,1280],"counts":"..."}}],"elapsed_ms":12.4}
+```
+
+`forward` emits the prompt anchor then later frames. `backward` emits the
+anchor then earlier frames in descending index order. `both` emits that backward
+sequence once, then the later forward sequence. Reverse traversal spools its
+bounded decoded prefix to a temporary disk file rather than retaining all prior
+RGB frames in RAM. The HTTP adapter advances synchronous tracker work one frame
+at a time in a worker thread, so the ASGI event loop can still accept a cancel
+or readiness request between events.
+
+stream을 만들기 전에 worker가 이미 draining 상태이거나 VRAM admission을
+통과하지 못하면 일반 `503`/`429`로 응답하고 `200 NDJSON`을 시작하지 않는다.
+다만 stream이 시작된 뒤의 CUDA fault나 client disconnect는 NDJSON 연결을
+끝낼 수 있으므로, client는 마지막 event가 없는 경우 `/health/ready`를 확인한
+뒤 필요하면 새 session에서 재시도해야 한다.
+
+One session has at most one active propagation. While it runs, prompt/object/
+reset mutations return `409`; `DELETE .../propagations` asks that stream to
+stop. The stream releases its reservation on normal completion, cancellation,
+disconnect/generator close, session deletion, or cleanup.
+
+#### Common-anchor restriction
+
+Native temporal memory is causal. For one propagation request, all selected
+objects must have been most recently prompted on the same `frame_index`.
+Omitting `start_frame_index` uses that shared anchor; supplying it is allowed
+only when it equals the same anchor. A mixed-anchor object set or arbitrary
+start index is rejected with `422`, rather than silently fabricating temporal
+history. Propagate each anchor group separately after adding/refining prompts.
+
+### Python client and local CLI
+
+The following client consumes the response without buffering the complete
+NDJSON stream.
+
+```python
+import json
+from pathlib import Path
+
+import requests
+
+base_url = "http://127.0.0.1:8000"
+with Path("clip.mp4").open("rb") as source:
+    created = requests.post(
+        f"{base_url}/v1/videos/sessions",
+        files={"video": ("clip.mp4", source, "video/mp4")},
+        timeout=120,
+    )
+created.raise_for_status()
+session_id = created.json()["session_id"]
+
+try:
+    prompt = requests.post(
+        f"{base_url}/v1/videos/sessions/{session_id}/prompts",
+        json={"frame_index": 0, "text": "person"},
+        timeout=120,
+    )
+    prompt.raise_for_status()
+    object_id = prompt.json()["object"]["object_id"]
+    with requests.post(
+        f"{base_url}/v1/videos/sessions/{session_id}/propagations",
+        json={"direction": "forward", "object_ids": [object_id]},
+        stream=True,
+        timeout=120,
+    ) as stream:
+        stream.raise_for_status()
+        for line in stream.iter_lines():
+            if line:
+                print(json.loads(line))
+finally:
+    requests.delete(f"{base_url}/v1/videos/sessions/{session_id}", timeout=30)
+```
+
+For an offline, one-shot local diagnostic, the CLI uses the same lifecycle and
+application adapter rather than starting an HTTP client. stdout is NDJSON and
+stderr is reserved for diagnostics.
+
+```bash
+uv run python -m sam3_api.cli video track ./clip.mp4 \
+  --frame 0 --text "person" --direction both > tracked.ndjson
+```
+
+The implementation is available for native video workers, but it is not yet a
+release acceptance claim: final upstream golden parity, long-running
+cancel/fault/soak measurements, and full offline GPU Docker validation remain
+pending.

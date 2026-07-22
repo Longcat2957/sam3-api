@@ -1,0 +1,34 @@
+# Repository and local-development state never belong in a runtime build.
+.agents/
+.codex/
+.git/
+.gitignore
+.internal/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.uv-cache/
+.uv-python/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+demo-output/
+
+# Tests, development documentation, and reference fixtures are not installed
+# into the production image. Dockerfile copies its build inputs explicitly.
+docs/
+scripts/
+tests/
+
+# The source directory contains both a native checkpoint and an equivalent
+# Transformers checkpoint. Start from deny-by-default, then include exactly the
+# four lock-listed native runtime artifacts. The explicit safetensors rule is
+# retained as a guard against future pattern changes.
+huggingface_facebook_sam3/*
+!huggingface_facebook_sam3/sam3.pt
+!huggingface_facebook_sam3/merges.txt
+!huggingface_facebook_sam3/vocab.json
+!huggingface_facebook_sam3/LICENSE
+huggingface_facebook_sam3/model.safetensors

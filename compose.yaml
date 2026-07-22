@@ -1,0 +1,44 @@
+services:
+  sam3-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sam3-api:local
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    gpus:
+      - driver: nvidia
+        count: 1
+        capabilities: [gpu]
+    ports:
+      - "8000:8000"
+    environment:
+      SAM3_SERVICE_MODE: ${SAM3_SERVICE_MODE:-image}
+      SAM3_MAX_QUEUE_DEPTH: ${SAM3_MAX_QUEUE_DEPTH:-1}
+      SAM3_MAX_IMAGE_SESSIONS: ${SAM3_MAX_IMAGE_SESSIONS:-32}
+      SAM3_MAX_VIDEO_SESSIONS: ${SAM3_MAX_VIDEO_SESSIONS:-4}
+      SAM3_MAX_VIDEO_OBJECTS_PER_SESSION: ${SAM3_MAX_VIDEO_OBJECTS_PER_SESSION:-16}
+      SAM3_SESSION_TTL_SECONDS: ${SAM3_SESSION_TTL_SECONDS:-900}
+      SAM3_MAX_UPLOAD_BYTES: ${SAM3_MAX_UPLOAD_BYTES:-67108864}
+      SAM3_MAX_IMAGE_BATCH_ITEMS: ${SAM3_MAX_IMAGE_BATCH_ITEMS:-8}
+      SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES: ${SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES:-67108864}
+      SAM3_MAX_IMAGE_PIXELS: ${SAM3_MAX_IMAGE_PIXELS:-64000000}
+      SAM3_MAX_VIDEO_FRAMES: ${SAM3_MAX_VIDEO_FRAMES:-1800}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp/sam3-api:rw,noexec,nosuid,nodev,size=8589934592,mode=0700,uid=10001,gid=10001
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; response = urlopen('http://127.0.0.1:8000/health/live', timeout=2); raise SystemExit(0 if response.status == 200 else 1)"
+      interval: 30s
+      timeout: 3s
+      start_period: 10m
+      retries: 3

@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "upstream_code": {
+    "repository": "https://github.com/facebookresearch/sam3",
+    "commit": "46957e47805eaa273f4aa7bbbd25a88bca9108ce"
+  },
+  "model_source": {
+    "repository": "https://huggingface.co/facebook/sam3",
+    "revision": "main (content pinned by SHA-256)",
+    "local_directory": "huggingface_facebook_sam3",
+    "license_file": "LICENSE"
+  },
+  "runtime_files": [
+    {
+      "path": "sam3.pt",
+      "bytes": 3450062241,
+      "sha256": "9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e",
+      "purpose": "Native SAM 3 image and video checkpoint"
+    },
+    {
+      "path": "merges.txt",
+      "bytes": 524619,
+      "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+      "purpose": "CLIP-style BPE merge rules"
+    },
+    {
+      "path": "vocab.json",
+      "bytes": 862328,
+      "sha256": "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+      "purpose": "CLIP-style BPE vocabulary"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 7352,
+      "sha256": "bec48f70bd37bf8280a9d1ebf01642d26086f6122ba735baa08fe03c5a6e7448",
+      "purpose": "SAM License distributed with the runtime image"
+    }
+  ],
+  "excluded_source_files": [
+    {
+      "path": "model.safetensors",
+      "bytes": 3439938512,
+      "sha256": "6d06f0a5f84e435071fe6603e61d0b4cc7b40e0d39d487cfd4d67d8cc11cc14a",
+      "reason": "Equivalent Transformers-format checkpoint; native v1 runtime loads sam3.pt only."
+    },
+    {
+      "path": "config.json",
+      "bytes": 25843,
+      "sha256": "4616385e4b21f2e5e22c875b65679185cbccfa95de42542b9166f7dc3d57160f",
+      "reason": "Transformers model metadata; the native builder has a typed local architecture config."
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 3642073,
+      "sha256": "6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35",
+      "reason": "Transformers tokenizer serialization; native tokenizer reads merges.txt and vocab.json directly."
+    },
+    {
+      "path": "tokenizer_config.json",
+      "bytes": 799,
+      "sha256": "39670ad98457fe8f14ca59f6bb74591e9fc850974380a63993e5b8ffc865baa2",
+      "reason": "Transformers tokenizer metadata; special-token constants are local native-code invariants."
+    },
+    {
+      "path": "special_tokens_map.json",
+      "bytes": 588,
+      "sha256": "2cdb3b8331a60c92fc1e55a13e9fd61fd2293c5a51275fdcccd62b780052530e",
+      "reason": "Transformers tokenizer metadata; native tokenizer has no runtime dependency on this file."
+    },
+    {
+      "path": "processor_config.json",
+      "bytes": 1712,
+      "sha256": "6420cf2671fa9309ea95bc0144a8b9861666d1c5f43c8db09e410dacda974fce",
+      "reason": "Transformers processor metadata; image preprocessing is implemented by the local native path."
+    }
+  ]
+}

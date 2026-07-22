@@ -1,0 +1,55 @@
+# Python environments, managed interpreters, and generated artifacts
+.venv/
+.uv/
+.uv-python/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+build/
+dist/
+.wheels/
+pip-wheel-metadata/
+
+# Tool caches and reports
+.pytest_cache/
+.mypy_cache/
+.pyre/
+.pytype/
+.ruff_cache/
+.uv-cache/
+.hypothesis/
+.nox/
+.tox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local developer/editor state, OS files, and secrets
+.agents/
+.codex/
+.internal/
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+*.log
+
+# One-off local inference inputs, overlays, and streamed demo results
+demo-output/
+
+# User-provided model assets stay local. Docker has its own explicit allowlist
+# for the four native runtime files, while models.lock.json retains provenance.
+huggingface_facebook_sam3/*.pt
+huggingface_facebook_sam3/*.safetensors
+huggingface_facebook_sam3/config.json
+huggingface_facebook_sam3/processor_config.json
+huggingface_facebook_sam3/special_tokens_map.json
+huggingface_facebook_sam3/tokenizer.json
+huggingface_facebook_sam3/tokenizer_config.json
