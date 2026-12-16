@@ -12,7 +12,7 @@ def test_default_runtime_config_uses_local_native_checkpoint() -> None:
     config = RuntimeConfig.from_environ({})
 
     assert config.service_mode is ServiceMode.IMAGE
-    assert config.checkpoint_path.as_posix() == "huggingface_facebook_sam3/sam3.pt"
+    assert config.checkpoint_path.as_posix() == "huggingface_facebook_sam3/sam3.1_multiplex.pt"
     assert config.max_queue_depth == 1
     assert config.session_ttl_seconds == 900
     assert config.max_image_sessions == 32
@@ -73,7 +73,7 @@ def test_runtime_config_parses_explicit_values() -> None:
             {"SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES": "nope"},
             "SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES",
         ),
-        ({"SAM3_CHECKPOINT_FILENAME": "nested/sam3.pt"}, "SAM3_CHECKPOINT_FILENAME"),
+        ({"SAM3_CHECKPOINT_FILENAME": "nested/sam3.1_multiplex.pt"}, "SAM3_CHECKPOINT_FILENAME"),
     ],
 )
 def test_runtime_config_rejects_invalid_values(environment: dict[str, str], message: str) -> None:

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import torch
 
-from sam3_api.model.builders import _select_static_interactive_tracker_state
-from sam3_api.model.checkpoint import load_exact_module_state
+from sam3_api.model.checkpoint import (
+    load_exact_module_state,
+    partition_native_checkpoint,
+    split_multiplex_tracker,
+)
 from sam3_api.model.interactive import (
     build_static_interactive_image_sam,
     build_static_interactive_sam,
@@ -17,8 +21,11 @@ from sam3_api.model.interactive import (
 def test_static_interactive_head_exact_loads_tracker_subset_and_runs_cpu_prompts() -> None:
     """Load all native static-SAM tensors then exercise point, box, and prior-mask prompts."""
     project_root = Path(__file__).resolve().parents[2]
-    checkpoint_path = project_root / "huggingface_facebook_sam3" / "sam3.pt"
+    checkpoint_path = project_root / "huggingface_facebook_sam3" / "sam3.1_multiplex.pt"
+    if not checkpoint_path.is_file():
+        pytest.skip("local SAM 3.1 checkpoint is not installed")
     model = build_static_interactive_sam(
+        multiplex=True,
         image_embedding_size=(4, 4),
         input_image_size=(56, 56),
     )
@@ -28,12 +35,9 @@ def test_static_interactive_head_exact_loads_tracker_subset_and_runs_cpu_prompts
         mmap=True,
         weights_only=True,
     )
-    tracker_static_head = {
-        key.removeprefix("tracker."): tensor
-        for key, tensor in checkpoint.items()
-        if key.startswith("tracker.sam_prompt_encoder.")
-        or key.startswith("tracker.sam_mask_decoder.")
-    }
+    tracker_static_head, _ = split_multiplex_tracker(
+        partition_native_checkpoint(checkpoint).tracker
+    )
 
     assert set(model.state_dict()) == set(tracker_static_head)
     report = load_exact_module_state(
@@ -78,23 +82,24 @@ def test_static_interactive_head_exact_loads_tracker_subset_and_runs_cpu_prompts
 def test_static_image_adapter_exact_loads_no_memory_embedding_too() -> None:
     """The static image profile keeps its one required non-head tracker tensor explicit."""
     project_root = Path(__file__).resolve().parents[2]
-    checkpoint_path = project_root / "huggingface_facebook_sam3" / "sam3.pt"
+    checkpoint_path = project_root / "huggingface_facebook_sam3" / "sam3.1_multiplex.pt"
+    if not checkpoint_path.is_file():
+        pytest.skip("local SAM 3.1 checkpoint is not installed")
     checkpoint = torch.load(
         checkpoint_path,
         map_location="cpu",
         mmap=True,
         weights_only=True,
     )
-    tracker = {
-        key.removeprefix("tracker."): tensor
-        for key, tensor in checkpoint.items()
-        if key.startswith("tracker.")
-    }
+    static_image_state, temporal = split_multiplex_tracker(
+        partition_native_checkpoint(checkpoint).tracker
+    )
+    static_image_state["no_mem_embed"] = temporal["interactivity_no_mem_embed"]
     model = build_static_interactive_image_sam(
+        multiplex=True,
         image_embedding_size=(4, 4),
         input_image_size=(56, 56),
     )
-    static_image_state = _select_static_interactive_tracker_state(tracker)
 
     assert set(model.state_dict()) == set(static_image_state)
     assert len(static_image_state) == 149

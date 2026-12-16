@@ -1,4 +1,4 @@
-"""Safe, explicit native ``sam3.pt`` loading and state-dict compatibility checks.
+"""Safe, explicit native SAM 3 and SAM 3.1 loading and compatibility checks.
 
 The provided SAM 3 checkpoint is a flat tensor mapping with top-level
 ``detector.`` and ``tracker.`` prefixes.  This module never downloads or
@@ -50,7 +50,7 @@ class CheckpointPartitionCounts:
     """Small provenance record retained after checkpoint tensors are released.
 
     A full :class:`NativeCheckpointPartitions` owns every CPU tensor from the
-    3.45 GiB checkpoint.  Long-lived model services retain this count-only
+    multi-gigabyte checkpoint.  Long-lived model services retain this count-only
     record instead, so `/v1/runtime` can describe what was loaded without
     keeping a second copy of the weight file resident in host memory.
     """
@@ -115,6 +115,30 @@ def partition_native_checkpoint(state: Mapping[str, Tensor]) -> NativeCheckpoint
             "native checkpoint must contain both detector and tracker tensors"
         )
     return NativeCheckpointPartitions(detector=detector, tracker=tracker)
+
+
+def split_multiplex_tracker(
+    tracker: Mapping[str, Tensor],
+) -> tuple[NativeStateDict, NativeStateDict]:
+    """Map SAM 3.1's interactive weights separately from its propagation decoder.
+
+    The similarly named `model.sam_mask_decoder` has 16 object slots and
+    must stay in the temporal graph. Never share those weights with clicks.
+    """
+    interactive: NativeStateDict = {}
+    propagation: NativeStateDict = {}
+    for key, value in tracker.items():
+        if key.startswith(
+            ("model.interactive_sam_prompt_encoder.", "model.interactive_sam_mask_decoder.")
+        ):
+            interactive[key.removeprefix("model.interactive_")] = value
+        elif key.startswith("model."):
+            propagation[key.removeprefix("model.")] = value
+        else:
+            raise CheckpointLoadError(f"unexpected SAM 3.1 tracker key: {key}")
+    if len(interactive) != 148 or len(propagation) != 309:
+        raise CheckpointLoadError("SAM 3.1 requires 148 interactive and 309 propagation tensors")
+    return interactive, propagation
 
 
 def load_exact_module_state(

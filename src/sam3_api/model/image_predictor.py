@@ -28,6 +28,7 @@ from sam3_api.media.images import ImageGeometry, PreparedImage, prepare_image
 from .core.data import FindStage, NestedTensor
 from .core.geometry import Prompt
 from .image import GroundingOutput, ImageBackboneOutput, Sam3Image
+from .vl_backbone import SAM3VLBackboneTri
 
 type BoxInput = Tensor | Sequence[Sequence[float]]
 type ImageInput = Image.Image | np.ndarray | Tensor
@@ -115,7 +116,12 @@ class Sam3ImagePredictor:
             raise ValueError("prepared image tensor must have shape [1, 3, height, width]")
         image_tensor = tensor.to(device=self.device, dtype=torch.float32)
         with self._inference_context():
-            raw_backbone_output = self.model.backbone.forward_image(image_tensor)
+            backbone = self.model.backbone
+            raw_backbone_output = (
+                backbone.forward_prompt(image_tensor)
+                if isinstance(backbone, SAM3VLBackboneTri)
+                else backbone.forward_image(image_tensor)
+            )
         return CachedImageState(
             prepared=prepared,
             backbone_out=self._coerce_visual_backbone_output(raw_backbone_output),

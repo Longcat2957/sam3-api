@@ -220,6 +220,7 @@ class UniversalSegmentationHead(SegmentationHead):
         presence_head: bool = False,
         dot_product_scorer: nn.Module | None = None,
         cross_attend_prompt: nn.Module | None = None,
+        normalized_residual: bool = False,
     ) -> None:
         super().__init__(
             hidden_dim=hidden_dim,
@@ -237,6 +238,7 @@ class UniversalSegmentationHead(SegmentationHead):
         if presence_head:
             self.presence_head = dot_product_scorer or LinearPresenceHead(hidden_dim)
         self.cross_attend_prompt = cross_attend_prompt
+        self.normalized_residual = normalized_residual
         self.cross_attn_norm: nn.LayerNorm | None = None
         if cross_attend_prompt is not None:
             self.cross_attn_norm = nn.LayerNorm(hidden_dim)
@@ -266,14 +268,13 @@ class UniversalSegmentationHead(SegmentationHead):
                 raise AssertionError("prompt cross-attention normalization was not initialized")
             normalized = self.cross_attn_norm(encoder_hidden_states)
             encoder_hidden_states = (
-                normalized
-                + cast(
-                    tuple[Tensor, Tensor | None],
-                    self.cross_attend_prompt(
-                        query=normalized, key=prompt, value=prompt, key_padding_mask=prompt_mask
-                    ),
-                )[0]
-            )
+                normalized if self.normalized_residual else encoder_hidden_states
+            ) + cast(
+                tuple[Tensor, Tensor | None],
+                self.cross_attend_prompt(
+                    query=normalized, key=prompt, value=prompt, key_padding_mask=prompt_mask
+                ),
+            )[0]
         presence: Tensor | None = None
         if self.presence_head is not None:
             pooled = encoder_hidden_states.mean(0)

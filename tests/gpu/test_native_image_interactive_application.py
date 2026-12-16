@@ -22,7 +22,7 @@ from sam3_api.runtime.config import RuntimeConfig, ServiceMode
 
 
 def _gpu_integration_enabled() -> bool:
-    """Require an explicit opt-in before loading the full 3.45 GiB checkpoint."""
+    """Require an explicit opt-in before loading the full 3.50 GB checkpoint."""
     return os.environ.get("SAM3_RUN_GPU_PARITY") == "1"
 
 
@@ -76,7 +76,9 @@ def test_native_interactive_session_runs_through_fastapi_worker_thread_boundary(
         )
 
         assert len(first.candidates) >= 1
+        assert all(0 <= candidate.score <= 1 for candidate in first.candidates)
         assert len(refined.candidates) == 1
+        assert 0 <= refined.candidates[0].score <= 1
         assert refined.candidates[0].candidate_id is not None
         adapter.delete_session(session.session_id)
     finally:

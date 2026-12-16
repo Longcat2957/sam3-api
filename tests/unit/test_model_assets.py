@@ -86,7 +86,7 @@ def test_manifest_rejects_escaping_relative_paths(tmp_path: Path) -> None:
                 "model_source": {"local_directory": "model"},
                 "runtime_files": [
                     {
-                        "path": "../sam3.pt",
+                        "path": "../sam3.1_multiplex.pt",
                         "bytes": 1,
                         "sha256": "0" * 64,
                         "purpose": "invalid path fixture",
@@ -117,20 +117,20 @@ def test_manifest_rejects_a_symlink_that_escapes_model_directory(tmp_path: Path)
 
 
 def test_real_lock_can_check_checkpoint_metadata_without_deserializing_it() -> None:
-    """The 3.45 GB checkpoint is only stat'ed here, never read or torch-loaded."""
+    """The 3.50 GB checkpoint is only stat'ed here, never read or torch-loaded."""
     project_root = _project_root()
     model_directory = project_root / "huggingface_facebook_sam3"
-    if not model_directory.is_dir():
+    if not (model_directory / "sam3.1_multiplex.pt").is_file():
         pytest.skip("local SAM 3 assets are not present in this source checkout")
 
     manifest = ModelAssetManifest.load(project_root / "models.lock.json")
     validated = manifest.validate_directory(
         model_directory,
-        required_paths=["sam3.pt"],
+        required_paths=["sam3.1_multiplex.pt"],
         verify_hashes=False,
     )
 
-    assert validated.path_for("sam3.pt").stat().st_size == 3_450_062_241
+    assert validated.path_for("sam3.1_multiplex.pt").stat().st_size == 3_502_755_717
 
 
 def test_real_lock_hashes_small_local_tokenizer_assets() -> None:
@@ -151,3 +151,16 @@ def test_real_lock_hashes_small_local_tokenizer_assets() -> None:
         "vocab.json",
         "LICENSE",
     ]
+
+
+def test_legacy_checkpoint_is_only_selected_explicitly() -> None:
+    """The 3.0 and 3.1 runtime profiles require separate pinned checkpoints."""
+    path = _project_root() / "models.lock.json"
+    current = ModelAssetManifest.load(path).runtime_files
+    legacy = ModelAssetManifest.load(path, checkpoint_filename="sam3.pt").runtime_files
+    assert current[0].relative_path.name == "sam3.1_multiplex.pt"
+    assert legacy[0].relative_path.name == "sam3.pt"
+    assert legacy[0].sha256 != current[0].sha256
+    assert legacy[1:] == current[1:]
+    with pytest.raises(ModelAssetError, match="not listed"):
+        ModelAssetManifest.load(path, checkpoint_filename="sam3-other.pt")

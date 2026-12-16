@@ -1,9 +1,10 @@
-# SAM 3 모델 아키텍처와 재구성 경계
+# SAM 3.1 모델 아키텍처와 구현 범위
 
-이 문서는 `facebookresearch/sam3@46957e47805eaa273f4aa7bbbd25a88bca9108ce`를
-기준으로 하는 native `sam3.pt` 추론 경로를 설명한다. 프로젝트 런타임은 공식
-`sam3` package를 import하지 않는다. 필요한 수학 블록만 `sam3_api.model` 아래에
-재구성하고, 각 적응 파일의 헤더에 원본 파일과 SAM License provenance를 남긴다.
+기본 체크포인트는 [facebook/sam3.1](https://huggingface.co/facebook/sam3.1)의
+`sam3.1_multiplex.pt`다. [Meta 기준 구현](https://github.com/facebookresearch/sam3/tree/a922b94a49a24e442a452361d1cc661bd969d2f4)의
+Object Multiplex 추적기와 이미지 모델을 로컬 PyTorch 모듈로 구성한다.
+기존 SAM 3 코드의 기준 커밋과 모델 파일별 해시는 [models.lock.json](../models.lock.json)에
+기록한다. 런타임은 로컬 자산만 읽는다.
 
 ## 전체 데이터 흐름
 
@@ -12,7 +13,7 @@ upload bytes
   → PIL RGB decode / limit check
   → [1, 3, 1008, 1008] float32 normalize
   → ViTDet (32 blocks, 1024 channels, patch 14)
-  → dual FPN (256 channels; detector + optional interactive SAM branch)
+  → tri-neck FPN (256 channels, detection / interaction / propagation)
   ┬→ CLIP BPE (32 tokens) → VE text encoder (24 blocks)
   └→ geometry prompt encoder (text / positive-negative boxes / points)
   → 6-layer fusion encoder
@@ -21,10 +22,11 @@ upload bytes
   → original-coordinate boxes / resized masks / COCO compressed RLE
 
 video profile additionally:
-  RGB frame → shared detector/interactive FPN
+  RGB prompt frame → shared ViT → three FPN branches
   ┬→ point or one positive box → static SAM prompt/mask head
   └→ text, negative box, or multi-box → detector mask prior → static SAM
-  → memory encoder + temporal tracker (independent forward/backward banks)
+  → group selected objects by 16 slots → encode anchor memory
+  → next RGB frame → propagation FPN → memory attention → multiplex decoder
   → CPU binary mask/RLE at application boundary → frame-by-frame NDJSON
 ```
 
@@ -35,18 +37,19 @@ mask/box를 복원하는 데만 사용한다.
 
 ## checkpoint 불변식
 
-`sam3.pt`는 wrapper가 없는 flat `state_dict`다.
+`sam3.1_multiplex.pt`는 평면 `state_dict`다. 로드하는 모듈별로 키, 텐서 모양,
+dtype을 검사한다. 검출기와 대화형 헤드는 이미지와 비디오가 공유한다.
 
-| namespace | tensor 수 | 사용 위치 |
+| 네임스페이스 | 텐서 수 | 사용 위치 |
 |---|---:|---|
-| `detector.*` | 1,156 | image grounding 및 video detector |
-| `tracker.*` | 309 | interactive image mask refinement 및 video tracking |
+| `detector.*` | 1,166 | 공유 ViT, 세 FPN 분기, 텍스트·도형 프롬프트 검출기 |
+| `tracker.model.interactive_sam_{prompt_encoder,mask_decoder}.*` | 148 | 이미지 보정과 비디오 시작 프레임의 대화형 마스크 헤드 |
+| `tracker.model.*`의 나머지 | 309 | `MultiplexMemoryCore`의 메모리, 포인터, 전파 디코더 등 |
 
-이미지의 non-interactive profile은 `detector.*`만 로드한다. 이 profile에서
-`backbone.vision_backbone.sam2_convs.*` 22개는 checkpoint에는 있지만 interactive
-FPN이 생성되지 않으므로 명시적인 allowlist로만 제외한다. 그 외 key, shape, dtype
-차이는 startup failure다. video profile은 detector와 tracker를 모두 구성해 native
-전체 state를 strict하게 검증한다.
+`image` 서비스는 대화형 헤드에 `interactivity_no_mem_embed` 한 개를 추가로
+로드한다. `video`와 `all`은 1,623개 텐서를 모두 로드하며, `all`의 이미지 경로는
+추적기의 같은 임베딩과 대화형 헤드를 재사용한다. 이미지 보정과 비디오 추적 모두
+원시 마스크 품질 점수로 후보를 고르고 API 점수에 sigmoid를 적용한다.
 
 ## 코드 mapping
 
@@ -58,67 +61,32 @@ FPN이 생성되지 않으므로 명시적인 allowlist로만 제외한다. 그 
 | detector transformer and prompt/mask head | `model/core/{encoder,decoder,geometry,segmentation}.py` | `model/{encoder,decoder,geometry_encoders,maskformer_segmentation}.py` |
 | image model / processor | `model/{image,builders}.py` | `model/{sam3_image,sam3_image_processor}.py` |
 | tracker / memory / video assembly/predictor | `model/{memory,interactive,tracker,video_model,video_predictor}.py` | `model/{memory,sam3_tracker_*,sam3_video_*}.py`, `sam/{prompt_encoder,mask_decoder,transformer}.py` |
+| Object Multiplex | `model/multiplex.py` | `model/{video_tracking_multiplex,multiplex_mask_decoder,multiplex_utils}.py` |
 
-## v1 tracker memory 경계
+## 비디오 전파
 
-비디오의 tracker checkpoint는 static SAM head와 temporal memory core로 명시적으로
-나뉜다. 이 분리는 가중치를 중복해서 보유하기 위한 것이 아니라, image-only
-interactive 경로와 video 경로가 같은 prompt/mask head를 서로 다른 방식으로
-사용한다는 것을 코드에서 드러내기 위한 것이다.
+1. 프롬프트 프레임은 ViT를 한 번 실행한다. 점과 단일 양성 박스는 대화형 헤드에
+   직접 입력한다. 텍스트, 제외 영역 박스, 다중 박스는 검출기에서 최고 점수 마스크를
+   골라 대화형 헤드의 입력으로 쓴다. 객체별로 마지막 프롬프트 결과를 보관한다.
+2. 전파할 객체의 마지막 프롬프트 프레임이 같아야 한다. `object_ids` 순서대로
+   16개씩 묶고 마지막 묶음의 빈자리를 채운다. 메모리 인코더는 16개의 마스크와
+   각 마스크가 프롬프트에서 나온 것인지 나타내는 16개 채널을 입력받는다.
+3. 이후 프레임은 전파용 FPN만 계산한다. 이미지와 마스크 메모리를 분리한
+   cross-attention 뒤에 슬롯당 세 후보를 디코딩한다. 객체가 보이지 않으면
+   부재 상태를 메모리에 기록하고 해당 객체를 그 프레임의 응답에서 생략한다.
+4. 방향마다 시작 프레임과 최근 6개 프레임의 공간 메모리, 시작 프레임과 최근
+   15개 프레임의 포인터를 유지한다. 새 프롬프트, 객체 삭제, 전파 재시작 시
+   전파 기록을 비운다. `both`는 시작 프레임을 한 번만 전송한다.
 
-| 소유 모듈 | tracker tensor 수 | 역할 |
-|---|---:|---|
-| `StaticInteractiveSAM` | 148 | point/box/prior-mask → mask logits, mask token, object score |
-| `TrackerMemoryCore` | 161 | mask→spatial memory, no-memory/no-object embedding, object pointer, temporal RoPE cross-attention |
+서비스는 프롬프트당 한 객체를 등록한다. 공식 데모의 전파 중 자동 재검출,
+객체 연결과 신규 등록은 포함하지 않는다. 디코딩, 세션 수명, 객체 ID, RLE,
+NDJSON 처리는 애플리케이션이 담당한다. 재시작이나 OOM 복구 시 GPU 세션은 폐기한다.
 
-`partition_v1_video_tracker_state()`는 native checkpoint의 `tracker.` prefix를
-제거한 뒤 이 둘을 겹치지 않게 나눈다. 특히 `no_mem_embed`는 image-only static
-adapter에서는 head가 소유하지만, video에서는 첫 conditioning frame의 temporal
-feature에도 쓰이므로 `TrackerMemoryCore`가 소유한다.
+## 기존 SAM 3.0 호환성
 
-프레임 수준 호출 순서는 다음과 같다. Prompt frame은 먼저 temporal conditioning을
-얻은 뒤 static SAM을 실행하고, 일반 propagated frame은 해당 방향의 memory bank로
-conditioning한 뒤 static SAM을 실행한다.
-
-```text
-shared FPN frame features
-  → TrackerMemoryCore.condition_current_features(...)
-  → StaticInteractiveSAM.forward(...)
-  → TrackerMemoryCore.build_frame_output(mask token/object score/mask logits)
-  → object-local TrackerMemoryBank
-       ├── forward conditioning/non-conditioning history
-       └── backward conditioning/non-conditioning history
-  → next frame in the selected temporal direction
-```
-
-이 계층은 `TrackerFrameOutput`, `TrackerMemoryBank`, `MemoryConditioningResult`만
-반환한다. 비디오 디코드, 업로드, object ID, 세션 TTL, NDJSON은 이후 application
-계층이 소유하므로 모델 코드가 FastAPI 상태를 알 필요가 없다.
-
-`NativeVideoTrackerPredictor`는 이 model-side contract를 한 session-local state로
-묶는다. text/negative/multiple-box prompt는 detector의 best mask를 dense static-SAM
-prior로 연결하므로, HTTP가 허용한 prompt modality를 tracker 시작 시 버리지 않는다.
-각 object의 forward/backward memory는 별개라서 양방향 전파가 서로의 causal history를
-오염시키지 않는다. session에는 GPU tensor가 들어 있으므로 직렬화·복원하지 않으며,
-OOM cleanup 또는 worker restart에서는 폐기한다.
-
-`SAM3_SERVICE_MODE=all`은 video graph의 detector와 148-key static head를 image
-concept/interactive 경로에도 재사용한다. 따라서 all worker가 같은 checkpoint
-구성요소를 두 번 올리지는 않지만, 실제 target-GPU VRAM budget은 별도 인수 검증
-대상이다.
-
-## 의도적으로 제거한 분기
-
-- Hugging Face download, `iopath`, `pkg_resources`
-- train/eval dataset, loss, matcher, distributed/NCCL worker wrapper
-- SAM 3.1 multiplex, Agent, notebook/UI
-- FlashAttention-3, Triton/cc_torch, `torch.compile` 선택 경로
-- UUID session wrapper, `psutil`, multiprocessing predictor
-
-초기 native PyTorch 정확성 경로에서는 tracker hole filling을 `fill_hole_area=0`으로
-두어 Triton/cc_torch를 요구하지 않는다. 이 선택이 비디오 최종 parity에 영향을
-주는 경우에는 추가 dependency가 아니라 작은 local 후처리 구현과 fixture 비교로
-해결한다.
+로컬에서 `SAM3_CHECKPOINT_FILENAME=sam3.pt`를 지정하면 기존 dual FPN 검출기,
+148개 텐서의 대화형 헤드와 161개 텐서의 `TrackerMemoryCore`를 사용한다.
+이 경로는 객체별로 독립된 메모리를 관리한다. 이미지·비디오 요청 형식은 동일하다.
 
 ## 실행 dtype 정책
 

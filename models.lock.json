@@ -2,20 +2,21 @@
   "schema_version": 1,
   "upstream_code": {
     "repository": "https://github.com/facebookresearch/sam3",
-    "commit": "46957e47805eaa273f4aa7bbbd25a88bca9108ce"
+    "commit": "a922b94a49a24e442a452361d1cc661bd969d2f4",
+    "base_commit": "46957e47805eaa273f4aa7bbbd25a88bca9108ce"
   },
   "model_source": {
-    "repository": "https://huggingface.co/facebook/sam3",
-    "revision": "main (content pinned by SHA-256)",
+    "repository": "https://huggingface.co/facebook/sam3.1",
+    "revision": "daa63191845a41281374e725f4c9e51c7a824460",
     "local_directory": "huggingface_facebook_sam3",
     "license_file": "LICENSE"
   },
   "runtime_files": [
     {
-      "path": "sam3.pt",
-      "bytes": 3450062241,
-      "sha256": "9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e",
-      "purpose": "Native SAM 3 image and video checkpoint"
+      "path": "sam3.1_multiplex.pt",
+      "bytes": 3502755717,
+      "sha256": "0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6",
+      "purpose": "SAM 3.1 detector, interactive head and Object Multiplex tracker"
     },
     {
       "path": "merges.txt",
@@ -37,12 +38,6 @@
     }
   ],
   "excluded_source_files": [
-    {
-      "path": "model.safetensors",
-      "bytes": 3439938512,
-      "sha256": "6d06f0a5f84e435071fe6603e61d0b4cc7b40e0d39d487cfd4d67d8cc11cc14a",
-      "reason": "Equivalent Transformers-format checkpoint; native v1 runtime loads sam3.pt only."
-    },
     {
       "path": "config.json",
       "bytes": 25843,
@@ -73,5 +68,12 @@
       "sha256": "6420cf2671fa9309ea95bc0144a8b9861666d1c5f43c8db09e410dacda974fce",
       "reason": "Transformers processor metadata; image preprocessing is implemented by the local native path."
     }
-  ]
+  ],
+  "legacy_checkpoint": {
+    "path": "sam3.pt",
+    "bytes": 3450062241,
+    "sha256": "9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e",
+    "purpose": "Native SAM 3 image and video checkpoint",
+    "repository": "https://huggingface.co/facebook/sam3"
+  }
 }

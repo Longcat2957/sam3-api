@@ -12,16 +12,14 @@ decoding, detector prompting, static SAM decoding, and temporal memory in one
 large class.  This module retains only the model-side portion, expressed in
 small typed records:
 
-``RGB frame -> shared FPN -> temporal conditioning -> static SAM -> memory``.
+``RGB frame -> shared FPN -> prompt or propagation decoder -> memory``.
 
 It deliberately owns no FastAPI types, video decoder, CUDA queue, recovery
 policy, or RLE serialization.  The application service supplies decoded
 ``VideoFrame`` values serially and owns the surrounding resource policy.
 
-One :class:`NativeVideoTrackerSession` is process-local.  Every object has two
-independent :class:`~sam3_api.model.tracker.TrackerMemoryBank` instances so
-forward and backward propagation never contaminate each other's temporal
-history.
+SAM 3.1 packs the selected prompts at the common anchor and keeps bounded
+directional histories for the group. Legacy SAM 3 keeps per-object banks.
 """
 
 from __future__ import annotations
@@ -42,7 +40,13 @@ from sam3_api.media.images import ImageGeometry, PreparedImage, prepare_image
 from sam3_api.media.video import VideoFrame, VideoProbe
 
 from .image_predictor import CachedImageState, ImageGroundingResult, Sam3ImagePredictor
-from .interactive import HighResolutionFeatures, InteractiveMaskOutput, PointPrompts
+from .interactive import (
+    HighResolutionFeatures,
+    InteractiveMaskOutput,
+    PointPrompts,
+    merge_boxes_as_point_prompts,
+)
+from .multiplex import MultiplexHistory, MultiplexMemoryCore, ObjectMasks, PropagationGrid
 from .tracker import TrackerFrameOutput, TrackerMemoryBank
 from .video_model import NativeVideoTrackerModel, VideoFrameBackboneFeatures
 
@@ -118,6 +122,15 @@ class TrackedVideoObject:
 
 
 @dataclass(slots=True)
+class _Anchor:
+    """Latest prompt and the shared propagation grid at that frame."""
+
+    grid: PropagationGrid
+    masks: ObjectMasks
+    result: TrackedVideoObject
+
+
+@dataclass(slots=True)
 class _TrackedObjectState:
     """Mutable model state for exactly one object in one video session."""
 
@@ -125,6 +138,7 @@ class _TrackedObjectState:
     forward_memory: TrackerMemoryBank = field(default_factory=TrackerMemoryBank.empty)
     backward_memory: TrackerMemoryBank = field(default_factory=TrackerMemoryBank.empty)
     conditioning_results: dict[int, TrackedVideoObject] = field(default_factory=dict)
+    anchor: _Anchor | None = None
 
 
 @dataclass(slots=True)
@@ -152,6 +166,8 @@ class NativeVideoTrackerSession:
     next_object_id: int = 1
     closed: bool = False
     _frame_cache: _CachedVideoFrame | None = None
+    histories: dict[PropagationDirection, MultiplexHistory] = field(default_factory=dict)
+    selection: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,18 +238,21 @@ class NativeVideoTrackerPredictor:
         Running a foreground prompt makes this a real tracker-core warm-up,
         rather than a shallow checkpoint/device check.
         """
-        state = NativeVideoTrackerSession(frame_count=1)
+        state = NativeVideoTrackerSession(frame_count=2)
         frame = VideoFrame(
             index=0,
             timestamp_seconds=0.0,
             pixels=np.zeros((2, 2, 3), dtype=np.uint8),
         )
         try:
-            _ = self.prompt_frame(
+            result = self.prompt_frame(
                 state,
                 frame,
                 VideoTrackingPrompt(points=((0.5, 0.5, 1),)),
             )
+            if isinstance(self.model.temporal_core, MultiplexMemoryCore):
+                following = VideoFrame(index=1, timestamp_seconds=1 / 30, pixels=frame.pixels)
+                self.advance_objects(state, following, (result.object_id,), direction="forward")
         finally:
             self.close(state)
 
@@ -268,8 +287,23 @@ class NativeVideoTrackerPredictor:
                 else None
             )
             points, static_box = self._static_prompt_inputs(cached_frame.prepared.geometry, values)
+            core = self.model.temporal_core
+            if isinstance(core, MultiplexMemoryCore):
+                anchor = self._prompt_multiplex(
+                    core,
+                    cached_frame,
+                    object_state.object_id,
+                    points,
+                    static_box,
+                    previous_mask_logits,
+                )
+                object_state.anchor = anchor
+                state.objects[object_state.object_id] = object_state
+                state.next_object_id = max(state.next_object_id, object_state.object_id + 1)
+                state.histories.clear()
+                return anchor.result
             tracker_features, tracker_positions = cached_frame.features.as_tracker_tokens()
-            conditioned = self.model.temporal_core.condition_current_features(
+            conditioned = core.condition_current_features(
                 frame_index=frame.index,
                 is_initial_conditioning_frame=True,
                 current_vision_features=tracker_features,
@@ -312,6 +346,112 @@ class NativeVideoTrackerPredictor:
             state.next_object_id = max(state.next_object_id, object_state.object_id + 1)
         return result
 
+    def _prompt_multiplex(
+        self,
+        core: MultiplexMemoryCore,
+        cached: _CachedVideoFrame,
+        object_id: int,
+        points: PointPrompts | None,
+        box: Tensor | None,
+        prior: Tensor | None,
+    ) -> _Anchor:
+        """Decode clicks with the interactive head and retain a compact anchor for replays."""
+        grid = cached.features.propagation
+        if grid is None:
+            raise RuntimeError("SAM 3.1 prompt has no propagation features")
+        points = merge_boxes_as_point_prompts(points, box)
+        dense = None
+        if prior is not None:
+            dense = core.interactive_mask_downsample((prior > 0).float())
+        if points is None:
+            points = (
+                torch.zeros(1, 1, 2, device=self.device),
+                torch.full((1, 1), -1, device=self.device, dtype=torch.long),
+            )
+        output = self.model.static_sam.forward(
+            cached.features.image_embeddings + core.no_mem_embed.reshape(1, 256, 1, 1),
+            points=points,
+            previous_mask_logits=dense,
+            high_res_features=cached.high_res_features,
+            multimask_output=points[0].size(1) <= 1 and dense is None,
+        )
+        selected = ObjectMasks.select(output)
+        result = self._restore_tracked_result(
+            geometry=cached.prepared.geometry,
+            frame_index=cached.frame_index,
+            object_id=object_id,
+            selected_low_res=selected.logits,
+            selected_iou=selected.iou,
+            object_scores=selected.scores,
+        )
+        return _Anchor(grid, selected, result)
+
+    def advance_objects(
+        self,
+        state: NativeVideoTrackerSession,
+        frame: VideoFrame,
+        object_ids: tuple[int, ...],
+        *,
+        direction: PropagationDirection,
+    ) -> tuple[TrackedVideoObject | None, ...]:
+        """Track a common-anchor group in stable request order, including absent slots."""
+        core = self.model.temporal_core
+        if not isinstance(core, MultiplexMemoryCore):
+            return tuple(
+                self.advance_frame(state, frame, oid, direction=direction) for oid in object_ids
+            )
+        self._require_open_state(state)
+        self._validate_frame_index(state, frame)
+        if direction not in {"forward", "backward"}:
+            raise ValueError("direction must be 'forward' or 'backward'")
+        if not object_ids or len(set(object_ids)) != len(object_ids):
+            raise ValueError("multiplex tracking requires distinct object IDs")
+        anchors: list[_Anchor] = []
+        for oid in object_ids:
+            anchor = self._get_existing_object(state, oid).anchor
+            if anchor is None:
+                raise ValueError("multiplex object has no conditioning prompt")
+            anchors.append(anchor)
+        start = anchors[0].result.frame_index
+        if any(a.result.frame_index != start for a in anchors):
+            raise ValueError("multiplex objects require a common prompt frame")
+        if frame.index == start or state.selection != object_ids:
+            state.histories.clear()
+            state.selection = object_ids
+        if frame.index == start:
+            return tuple(a.result if a.result.is_present else None for a in anchors)
+
+        step = 1 if direction == "forward" else -1
+        history = state.histories.get(direction)
+        if frame.index != (history.last_index if history else start) + step:
+            raise ValueError("multiplex tracking requires consecutive frames from the prompt")
+        with self._inference_context():
+            if history is None:
+                prompts = ObjectMasks.stack([a.masks for a in anchors])
+                history = core.start(start, anchors[0].grid, prompts)
+                state.histories[direction] = history
+            state._frame_cache = None
+            prepared = prepare_image(frame.pixels)
+            grid, high_res = self.model.encode_propagation(prepared.tensor.to(self.device))
+            masks = core.advance(
+                grid, high_res, history, frame.index, state.frame_count, len(object_ids)
+            )
+            return tuple(
+                self._restore_tracked_result(
+                    geometry=prepared.geometry,
+                    frame_index=frame.index,
+                    object_id=oid,
+                    selected_low_res=masks.logits[i : i + 1],
+                    selected_iou=masks.iou[i : i + 1],
+                    object_scores=masks.scores[i : i + 1],
+                )
+                if present
+                else None
+                for i, (oid, present) in enumerate(
+                    zip(object_ids, (masks.scores[:, 0] > 0).tolist(), strict=True)
+                )
+            )
+
     def advance_frame(
         self,
         state: NativeVideoTrackerSession,
@@ -327,6 +467,9 @@ class NativeVideoTrackerPredictor:
         no-object score still commits the native no-object pointer/memory but
         returns ``None`` so an NDJSON application adapter can omit that object.
         """
+        core = self.model.temporal_core
+        if isinstance(core, MultiplexMemoryCore):
+            return self.advance_objects(state, frame, (object_id,), direction=direction)[0]
         self._require_open_state(state)
         self._validate_frame_index(state, frame)
         if direction not in {"forward", "backward"}:
@@ -348,7 +491,7 @@ class NativeVideoTrackerPredictor:
         with self._inference_context():
             cached_frame = self._get_frame_cache(state, frame)
             tracker_features, tracker_positions = cached_frame.features.as_tracker_tokens()
-            conditioned = self.model.temporal_core.condition_current_features(
+            conditioned = core.condition_current_features(
                 frame_index=frame.index,
                 is_initial_conditioning_frame=False,
                 current_vision_features=tracker_features,
@@ -393,11 +536,14 @@ class NativeVideoTrackerPredictor:
                 message=f"video object {object_id} was not found in this session",
             )
         del state.objects[object_id]
+        state.histories.clear()
 
     def reset(self, state: NativeVideoTrackerSession) -> None:
         """Discard prompts, temporal banks, and the current frame cache."""
         self._require_open_state(state)
         state.objects.clear()
+        state.histories.clear()
+        state.selection = ()
         state.next_object_id = 1
         state._frame_cache = None
 
@@ -405,8 +551,7 @@ class NativeVideoTrackerPredictor:
         """Release model-side session tensors without touching decoded media ownership."""
         if state.closed:
             return
-        state.objects.clear()
-        state._frame_cache = None
+        self.reset(state)
         state.closed = True
 
     def _encode_with_model(self, prepared: PreparedImage) -> VideoFrameBackboneFeatures:
@@ -617,10 +762,9 @@ class NativeVideoTrackerPredictor:
             raise RuntimeError(
                 "native video tracker supports exactly one object/frame prompt batch"
             )
-        if (
-            low_res_masks.size(1) != iou_predictions.size(1)
-            or mask_tokens.size(1) != iou_predictions.size(1)
-        ):
+        if low_res_masks.size(1) != iou_predictions.size(1) or mask_tokens.size(
+            1
+        ) != iou_predictions.size(1):
             raise RuntimeError("static SAM candidate masks, scores, and tokens must align")
         candidate_index = int(torch.argmax(iou_predictions[0]).item())
         selected_low_res = low_res_masks[:, candidate_index : candidate_index + 1].float()
@@ -633,7 +777,10 @@ class NativeVideoTrackerPredictor:
             mode="bilinear",
             align_corners=False,
         )
-        frame_output = self.model.temporal_core.build_frame_output(
+        core = self.model.temporal_core
+        if isinstance(core, MultiplexMemoryCore):
+            raise RuntimeError("per-object memory is exclusive to the legacy tracker")
+        frame_output = core.build_frame_output(
             frame_index=frame_index,
             current_vision_features=tracker_features,
             feature_size=cached_frame.features.feature_size,
@@ -644,7 +791,7 @@ class NativeVideoTrackerPredictor:
             iou_scores=selected_iou,
         )
         return frame_output, self._restore_tracked_result(
-            cached_frame=cached_frame,
+            geometry=cached_frame.prepared.geometry,
             frame_index=frame_index,
             object_id=object_id,
             selected_low_res=selected_low_res,
@@ -655,7 +802,7 @@ class NativeVideoTrackerPredictor:
     def _restore_tracked_result(
         self,
         *,
-        cached_frame: _CachedVideoFrame,
+        geometry: ImageGeometry,
         frame_index: int,
         object_id: int,
         selected_low_res: Tensor,
@@ -668,7 +815,7 @@ class NativeVideoTrackerPredictor:
         if object_scores.shape != (1, 1):
             raise RuntimeError("static SAM object_score_logits must have shape [1, 1]")
         is_present = bool(object_scores[0, 0] > 0)
-        restored_logits = cached_frame.prepared.geometry.restore_mask_logits(selected_low_res)
+        restored_logits = geometry.restore_mask_logits(selected_low_res)
         if is_present:
             mask = restored_logits[0, 0].detach().to("cpu").numpy() > 0.0
             score = float(
@@ -679,8 +826,8 @@ class NativeVideoTrackerPredictor:
             )
             box = _mask_box(mask)
         else:
-            height = cached_frame.prepared.geometry.original_height
-            width = cached_frame.prepared.geometry.original_width
+            height = geometry.original_height
+            width = geometry.original_width
             mask = np.zeros((height, width), dtype=np.bool_)
             score = 0.0
             box = (0.0, 0.0, 0.0, 0.0)
@@ -695,7 +842,10 @@ class NativeVideoTrackerPredictor:
 
     def _memory_image_size(self) -> int:
         """Return the tracker-configured full-resolution memory-mask size."""
-        image_size = self.model.temporal_core.config.image_size
+        core = self.model.temporal_core
+        if isinstance(core, MultiplexMemoryCore):
+            return self.model.static_sam.config.input_image_size[0]
+        image_size = core.config.image_size
         if image_size <= 0:
             raise RuntimeError("native tracker memory image_size must be positive")
         return image_size
@@ -704,9 +854,7 @@ class NativeVideoTrackerPredictor:
     def _requires_detector_prior(prompt: _PromptValues) -> bool:
         """Choose detector grounding for modalities static SAM cannot represent alone."""
         return bool(
-            prompt.text is not None
-            or prompt.negative_boxes
-            or len(prompt.positive_boxes) > 1
+            prompt.text is not None or prompt.negative_boxes or len(prompt.positive_boxes) > 1
         )
 
     def _prepare_object_for_prompt(
@@ -808,9 +956,7 @@ class NativeVideoTrackerPredictor:
             getattr(prompt, "negative_boxes_xyxy", getattr(prompt, "negative_boxes", ())),
             "negative_boxes",
         )
-        points = _coerce_points(
-            getattr(prompt, "points_xy_label", getattr(prompt, "points", ()))
-        )
+        points = _coerce_points(getattr(prompt, "points_xy_label", getattr(prompt, "points", ())))
         if text is None and not positive and not negative and not points:
             raise Sam3ApiError(
                 code=ErrorCode.INVALID_REQUEST,
@@ -840,12 +986,7 @@ class NativeVideoTrackerPredictor:
                     code=ErrorCode.INVALID_REQUEST,
                     message=f"{field_name} must contain finite coordinates",
                 )
-            if (
-                x0 < 0
-                or y0 < 0
-                or x1 > geometry.original_width
-                or y1 > geometry.original_height
-            ):
+            if x0 < 0 or y0 < 0 or x1 > geometry.original_width or y1 > geometry.original_height:
                 raise Sam3ApiError(
                     code=ErrorCode.INVALID_REQUEST,
                     message=f"{field_name} must lie inside the original frame bounds",

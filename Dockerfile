@@ -47,7 +47,7 @@ FROM builder AS asset-verifier
 
 RUN install -d -m 0755 /opt/sam3-assets/model
 COPY --chmod=0444 models.lock.json /opt/sam3-assets/models.lock.json
-COPY --chmod=0444 huggingface_facebook_sam3/sam3.pt /opt/sam3-assets/model/sam3.pt
+COPY --chmod=0444 huggingface_facebook_sam3/sam3.1_multiplex.pt /opt/sam3-assets/model/sam3.1_multiplex.pt
 COPY --chmod=0444 huggingface_facebook_sam3/merges.txt /opt/sam3-assets/model/merges.txt
 COPY --chmod=0444 huggingface_facebook_sam3/vocab.json /opt/sam3-assets/model/vocab.json
 COPY --chmod=0444 huggingface_facebook_sam3/LICENSE /opt/sam3-assets/model/LICENSE
@@ -61,12 +61,12 @@ ARG APP_GID=10001
 ARG APP_UID=10001
 
 LABEL org.opencontainers.image.title="sam3-api" \
-      org.opencontainers.image.description="Offline native SAM 3 GPU API service" \
+      org.opencontainers.image.description="Offline native SAM 3.1 GPU API service" \
       org.opencontainers.image.source="https://github.com/facebookresearch/sam3" \
-      org.opencontainers.image.revision="46957e47805eaa273f4aa7bbbd25a88bca9108ce" \
+      org.opencontainers.image.revision="a922b94a49a24e442a452361d1cc661bd969d2f4" \
       org.opencontainers.image.licenses="SAM License" \
-      io.sam3.model.repository="https://huggingface.co/facebook/sam3" \
-      io.sam3.model.checkpoint.sha256="9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e"
+      io.sam3.model.repository="https://huggingface.co/facebook/sam3.1" \
+      io.sam3.model.checkpoint.sha256="0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/tmp/sam3-api \
@@ -74,7 +74,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    SAM3_CHECKPOINT_FILENAME=sam3.pt \
+    SAM3_CHECKPOINT_FILENAME=sam3.1_multiplex.pt \
     SAM3_MODEL_DIRECTORY=/app/models \
     SAM3_SERVICE_MODE=image \
     TMPDIR=/tmp/sam3-api \
@@ -104,12 +104,11 @@ COPY --from=builder --chown=0:0 /app/.venv /app/.venv
 COPY --from=asset-verifier --chown=0:0 /opt/sam3-assets/models.lock.json /app/models.lock.json
 COPY --from=asset-verifier --chown=0:0 /opt/sam3-assets/model/ /app/models/
 
-# Re-hash after final-stage copying. This catches an accidental copy or layer
-# change independently of the verifier stage without deserializing sam3.pt.
+# COPY preserves the verifier's 0444 file modes. Changing the checkpoint's
+# metadata in a later layer can cause a second copy of all 3.5 GB.
 RUN python -m sam3_api.cli doctor \
     --asset-lock /app/models.lock.json \
     --model-directory /app/models > /dev/null \
-    && chmod 0444 /app/models.lock.json /app/models/LICENSE /app/models/merges.txt /app/models/sam3.pt /app/models/vocab.json \
     && chmod 0555 /app/models
 
 USER sam3:sam3

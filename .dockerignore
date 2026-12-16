@@ -1,5 +1,6 @@
 # Repository and local-development state never belong in a runtime build.
 .agents/
+.aws/
 .codex/
 .git/
 .gitignore
@@ -10,6 +11,7 @@
 .uv-cache/
 .uv-python/
 .venv/
+dist/
 __pycache__/
 *.py[cod]
 .env
@@ -22,12 +24,9 @@ docs/
 scripts/
 tests/
 
-# The source directory contains both a native checkpoint and an equivalent
-# Transformers checkpoint. Start from deny-by-default, then include exactly the
-# four lock-listed native runtime artifacts. The explicit safetensors rule is
-# retained as a guard against future pattern changes.
+# Only ship the pinned SAM 3.1 files, even when older weights are also present.
 huggingface_facebook_sam3/*
-!huggingface_facebook_sam3/sam3.pt
+!huggingface_facebook_sam3/sam3.1_multiplex.pt
 !huggingface_facebook_sam3/merges.txt
 !huggingface_facebook_sam3/vocab.json
 !huggingface_facebook_sam3/LICENSE

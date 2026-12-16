@@ -5,21 +5,7 @@
 # sam3/model_builder.py and sam3/model/sam3_video_inference.py.
 # Adapted code remains subject to the SAM License distributed with this service.
 
-"""Explicit assembly of the bounded native SAM 3 v1 video model graph.
-
-The upstream video predictor combines detector inference, interactive SAM,
-temporal memory, object association, media decoding, and UI/session state in
-one large runtime.  This module intentionally owns only the checkpoint-backed
-model modules needed by a later predictor:
-
-``detector interactive FPN -> static SAM head -> temporal memory core``.
-
-It does *not* own a video, object IDs, prompts, or propagation policy.  Those
-belong to a service/predictor layer.  Keeping the checkpoint partitions here
-makes an important native SAM 3 distinction explicit: the video static-SAM
-head owns 148 ``sam_*`` tracker tensors, and :class:`TrackerMemoryCore` owns
-the remaining 161 temporal tensors, including ``no_mem_embed``.
-"""
+"""Strict assembly of the SAM 3.1 Object Multiplex and legacy SAM 3 graphs."""
 
 from __future__ import annotations
 
@@ -32,7 +18,7 @@ from typing import cast
 import torch
 from torch import Tensor, nn
 
-from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME
+from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAME
 
 from .assets import ModelAssetManifest, ValidatedModelAssets
 from .builders import NativeModelBuildError, _configure_tf32, _create_native_image_graph
@@ -42,17 +28,20 @@ from .checkpoint import (
     load_exact_module_state,
     partition_native_checkpoint,
     read_native_checkpoint,
+    split_multiplex_tracker,
 )
 from .config import DEFAULT_NATIVE_ARCHITECTURE, NativeModelLoadConfig
 from .core.data import NestedTensor
 from .image import ImageBackboneOutput, Sam3Image
 from .interactive import HighResolutionFeatures, StaticInteractiveSAM, build_static_interactive_sam
+from .multiplex import MultiplexMemoryCore, PropagationGrid
 from .tokenizer import NativeClipBpeTokenizer
 from .tracker import (
     TrackerMemoryCore,
     build_tracker_memory_core,
     partition_v1_video_tracker_state,
 )
+from .vl_backbone import SAM3VLBackboneTri
 
 __all__ = [
     "BuiltVideoTrackerModel",
@@ -82,7 +71,7 @@ class VideoTrackerCheckpointReports:
 
     @property
     def loaded_tensor_count(self) -> int:
-        """Return the complete v1 tracker tensor count represented by these reports."""
+        """Return the complete tracker tensor count represented by these reports."""
         return self.static_sam.loaded_tensor_count + self.temporal_memory.loaded_tensor_count
 
 
@@ -91,11 +80,9 @@ class VideoFrameBackboneFeatures:
     """One frame's detector and interactive-FPN tensors before temporal conditioning.
 
     ``image_embeddings`` and ``image_positions`` are batch-first final
-    interactive-FPN maps (normally ``[B, 256, 72, 72]``).  A later predictor
-    supplies their sequence-first form to
-    :meth:`TrackerMemoryCore.condition_current_features`, then feeds the
-    resulting conditioned map plus ``raw_high_res_features`` into
-    :class:`StaticInteractiveSAM`.
+    interactive-FPN maps (normally ``[B, 256, 72, 72]``). SAM 3.1 additionally
+    retains the propagation grid to encode all selected objects together.
+    Legacy SAM 3 reuses the interactive features for temporal attention.
 
     ``detector_backbone`` retains the independently weighted detector FPN, so
     text grounding can reuse this same vision pass without a second ViT call.
@@ -106,6 +93,7 @@ class VideoFrameBackboneFeatures:
     image_positions: Tensor
     raw_high_res_features: HighResolutionFeatures
     feature_size: tuple[int, int]
+    propagation: PropagationGrid | None = None
 
     def as_tracker_tokens(self) -> tuple[Tensor, Tensor]:
         """Return final interactive maps as ``[height*width, batch, channels]`` tokens."""
@@ -115,13 +103,9 @@ class VideoFrameBackboneFeatures:
 
 
 class NativeVideoTrackerModel(nn.Module):
-    """The three native modules needed by a future single-process video predictor.
+    """Shared detector, interactive head and temporal core for video inference.
 
-    The wrapper intentionally has no mutable inference/session state.  Its
-    caller owns a :class:`~sam3_api.model.tracker.TrackerMemoryBank` per
-    tracked object and determines which frames are conditioning frames.  The
-    wrapper merely ensures that all three learned components move/evaluate
-    together and exposes the one shared visual-backbone pass.
+    The predictor owns the session state and selects the objects for each pass.
     """
 
     def __init__(
@@ -129,7 +113,7 @@ class NativeVideoTrackerModel(nn.Module):
         *,
         detector: Sam3Image,
         static_sam: StaticInteractiveSAM,
-        temporal_core: TrackerMemoryCore,
+        temporal_core: TrackerMemoryCore | MultiplexMemoryCore,
     ) -> None:
         """Register separately strict-loaded detector, SAM head, and memory modules."""
         super().__init__()
@@ -181,8 +165,27 @@ class NativeVideoTrackerModel(nn.Module):
         if image_tensor.device != self.device:
             raise ValueError("video frame tensor must be on the loaded model device")
 
-        raw_output = self.detector.backbone.forward_image(image_tensor)
+        backbone = self.detector.backbone
+        if isinstance(backbone, SAM3VLBackboneTri):
+            raw_output = backbone.forward_prompt(image_tensor, video=True)
+            return replace(
+                self._coerce_frame_backbone_output(raw_output),
+                propagation=PropagationGrid(*raw_output["propagation_grid"]),
+            )
+        raw_output = backbone.forward_image(image_tensor)
         return self._coerce_frame_backbone_output(raw_output)
+
+    def encode_propagation(self, image: Tensor) -> tuple[PropagationGrid, HighResolutionFeatures]:
+        """Skip detector and click features on ordinary SAM 3.1 tracking frames."""
+        backbone = self.detector.backbone
+        if not isinstance(backbone, SAM3VLBackboneTri):
+            raise RuntimeError("multiplex tracking requires a tri-neck")
+        output = backbone.forward_image(
+            image, need_sam3_out=False, need_interactive_out=False, need_propagation_out=True
+        )["sam2_backbone_out"]
+        fine, middle, coarse = output["backbone_fpn"]
+        grid = PropagationGrid(coarse.tensors, output["vision_pos_enc"][-1])
+        return grid, (fine.tensors, middle.tensors)
 
     @staticmethod
     def _coerce_frame_backbone_output(
@@ -233,10 +236,9 @@ class NativeVideoTrackerModel(nn.Module):
             )
         if image_embeddings.device != image_positions.device:
             raise RuntimeError("interactive final feature and position maps must share one device")
-        if (
-            feature_s0.size(0) != image_embeddings.size(0)
-            or feature_s1.size(0) != image_embeddings.size(0)
-        ):
+        if feature_s0.size(0) != image_embeddings.size(0) or feature_s1.size(
+            0
+        ) != image_embeddings.size(0):
             raise RuntimeError(
                 "interactive FPN feature batches must match the final embedding batch"
             )
@@ -260,7 +262,7 @@ class NativeVideoTrackerModel(nn.Module):
 class BuiltVideoTrackerModel:
     """Loaded video model plus only lightweight asset/checkpoint provenance.
 
-    The full 3.45 GiB checkpoint mapping is released before this record is
+    The full checkpoint mapping is released before this record is
     returned.  Component properties intentionally expose the same modules
     registered under ``model`` without duplicating ownership or state.
     """
@@ -284,8 +286,8 @@ class BuiltVideoTrackerModel:
         return self.model.static_sam
 
     @property
-    def temporal_core(self) -> TrackerMemoryCore:
-        """Return the 161-key temporal memory component."""
+    def temporal_core(self) -> TrackerMemoryCore | MultiplexMemoryCore:
+        """Return the temporal memory component for the selected checkpoint."""
         return self.model.temporal_core
 
     @property
@@ -304,7 +306,7 @@ def build_native_video_tracker_model(
     *,
     asset_lock_path: Path = Path("models.lock.json"),
 ) -> BuiltVideoTrackerModel:
-    """Build, strict-load, and place the local v1 detector/static-SAM/tracker graph.
+    """Build, strict-load, and place the local detector/static-SAM/tracker graph.
 
     Video execution always needs the independently weighted interactive FPN.
     Therefore this builder records an effective copy of ``config`` with
@@ -314,35 +316,44 @@ def build_native_video_tracker_model(
     core.
     """
     effective_config = _validate_and_make_video_config(config)
-    manifest = ModelAssetManifest.load(asset_lock_path)
+    manifest = ModelAssetManifest.load(
+        asset_lock_path, checkpoint_filename=effective_config.checkpoint_filename
+    )
     assets = manifest.validate_directory(
         effective_config.model_directory,
-        required_paths=("sam3.pt", "merges.txt", "vocab.json"),
         verify_hashes=effective_config.verify_asset_hashes,
     )
     tokenizer = NativeClipBpeTokenizer.from_model_directory(assets.model_directory)
     detector = _create_native_image_graph(effective_config, tokenizer)
-    static_sam = build_static_interactive_sam()
-    temporal_core = build_tracker_memory_core()
-    _validate_video_tracker_component_contract(static_sam, temporal_core)
+    temporal_core: MultiplexMemoryCore | TrackerMemoryCore
+    if effective_config.multiplex:
+        static_sam = build_static_interactive_sam(multiplex=True)
+        temporal_core = MultiplexMemoryCore()
+    else:
+        static_sam = build_static_interactive_sam()
+        temporal_core = build_tracker_memory_core()
     model = NativeVideoTrackerModel(
         detector=detector,
         static_sam=static_sam,
         temporal_core=temporal_core,
     )
 
-    state = read_native_checkpoint(assets.path_for("sam3.pt"))
+    state = read_native_checkpoint(assets.path_for(effective_config.checkpoint_filename))
     partitions = partition_native_checkpoint(state)
     detector_report = load_exact_module_state(
         detector,
         partitions.detector,
         module_name="native SAM 3 video detector with interactive FPN",
     )
-    tracker_reports = load_v1_video_tracker_state(
-        static_sam,
-        temporal_core,
-        partitions.tracker,
-    )
+    if isinstance(temporal_core, MultiplexMemoryCore):
+        head, temporal = split_multiplex_tracker(partitions.tracker)
+        tracker_reports = VideoTrackerCheckpointReports(
+            load_exact_module_state(static_sam, head, module_name="SAM 3.1 interactive"),
+            load_exact_module_state(temporal_core, temporal, module_name="SAM 3.1 multiplex"),
+        )
+        del head, temporal
+    else:
+        tracker_reports = load_v1_video_tracker_state(static_sam, temporal_core, partitions.tracker)
     checkpoint_partition_counts = partitions.counts
     # The flat mapping and its partitions retain the complete CPU checkpoint.
     # All learned parameters have already been copied into their modules; only
@@ -396,12 +407,12 @@ def load_v1_video_tracker_state(
 
 
 def _validate_and_make_video_config(config: NativeModelLoadConfig) -> NativeModelLoadConfig:
-    """Apply the fixed v1/model-device contract and force the required interactive FPN."""
+    """Apply the fixed model-device contract and force the required interactive FPN."""
     if config.architecture != DEFAULT_NATIVE_ARCHITECTURE:
-        raise NativeVideoModelBuildError("only the fixed native SAM 3 v1 architecture is supported")
-    if config.checkpoint_filename != DEFAULT_CHECKPOINT_FILENAME:
+        raise NativeVideoModelBuildError("only the fixed native SAM 3 architecture is supported")
+    if config.checkpoint_filename not in (DEFAULT_CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAME):
         raise NativeVideoModelBuildError(
-            f"native v1 requires checkpoint filename {DEFAULT_CHECKPOINT_FILENAME!r}"
+            f"unsupported native checkpoint: {config.checkpoint_filename}"
         )
     if config.torch_device.type == "cuda" and not torch.cuda.is_available():
         raise NativeVideoModelBuildError(

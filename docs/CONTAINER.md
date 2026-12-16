@@ -1,27 +1,27 @@
-# SAM 3 컨테이너 실행
+# SAM 3.1 컨테이너 실행
 
-이 이미지는 모델을 내려받는 런타임이 아니다. 빌드 context의
+[가중치 다운로드 절차](../README.md#빠른-시작)에 따라 빌드 전에 모델을 준비한다. 빌드 context의
 `huggingface_facebook_sam3/`에서 검증된 네이티브 자산만 복사하고, 최종
 stage에는 다음 네 파일만 둔다.
 
 | 파일 | 용도 |
 |---|---|
-| `sam3.pt` | 네이티브 SAM 3 image/video checkpoint |
+| `sam3.1_multiplex.pt` | SAM 3.1 검출기와 Object Multiplex 추적기 |
 | `merges.txt`, `vocab.json` | 로컬 CLIP BPE tokenizer |
 | `LICENSE` | SAM License 원문 |
 
-`model.safetensors`와 `config.json`, `tokenizer.json`,
+`config.json`, `tokenizer.json`,
 `tokenizer_config.json`, `special_tokens_map.json`, `processor_config.json`은
 원본의 provenance로만 `models.lock.json`에 남는다. Native runtime은 이
 Transformers metadata를 읽지 않으므로 Docker context 및 최종 image에서
-제외한다.
+제외한다. 로컬 호환용 `sam3.pt`와 Hugging Face 캐시도 전송하지 않는다.
 
 ## 빌드 전 검사
 
 ```bash
 python scripts/validate_container.py
 python scripts/validate_container.py --check-source-assets
-# sam3.pt를 포함해 전체 SHA-256을 다시 계산하는 release 전 검사
+# sam3.1_multiplex.pt를 포함해 전체 SHA-256을 다시 계산하는 release 전 검사
 python scripts/validate_container.py --verify-source-hashes
 ```
 
@@ -35,12 +35,12 @@ lock의 byte size와 SHA-256을 각각 검증한다. 이 검증은 checkpoint를
 
 ## 이미지 빌드
 
-개발용 기본 명령은 다음과 같다. 이때 네트워크는 `uv.lock`의 Python 및
-wheel을 builder에 설치하는 동안에만 필요하다. Hugging Face token, model
-download, `sam3` package 설치는 하지 않는다.
+빌드 시에는 CUDA와 uv 기반 이미지, OS 패키지, Python과 wheel을 받기 위해
+네트워크를 사용한다. 모델은 로컬에서 복사하므로 Hugging Face 토큰을
+빌드 인자나 환경 변수로 넘길 필요가 없다.
 
 ```bash
-docker build -t sam3-api:local .
+docker build -t sam3-api:3.1 -t sam3-api:local .
 ```
 
 Dockerfile의 기본 CUDA와 uv image는 각각 manifest-list digest로 고정되어 있다.
@@ -56,9 +56,42 @@ docker build \
 ```
 
 최종 stage에는 `uv`, dependency cache, host `.venv`, test/dev package,
-모델 원본의 Transformers artifacts를 복사하지 않는다. 다만 `sam3.pt`
-하나가 약 3.45 GB이므로 이미지 크기와 registry transfer 시간은 운영
+모델 원본의 Transformers artifacts를 복사하지 않는다. 다만 `sam3.1_multiplex.pt`
+하나가 약 3.50 GB이므로 이미지 크기와 registry transfer 시간은 운영
 용량 계획에 포함해야 한다.
+
+## 가중치를 포함한 이미지 파일로 옮기기
+
+빌드한 서버에서 프로젝트 루트를 기준으로 실행한다. `dist/`는 Git과 Docker
+빌드 컨텍스트에서 제외된다. 파일에는 모델 가중치가 포함되므로 접근 권한을
+관리한다.
+
+```bash
+mkdir -p dist
+docker image save sam3-api:3.1 | zstd -T4 -3 -o dist/sam3-api-3.1.tar.zst
+(cd dist && sha256sum sam3-api-3.1.tar.zst > sam3-api-3.1.tar.zst.sha256)
+```
+
+대상 서버에는 Docker와 GPU 드라이버, NVIDIA Container Toolkit이 필요하다.
+압축 파일과 체크섬 파일을 같은 디렉터리에 두고 아래 명령을 실행한다.
+소스 코드, 모델 볼륨, Hugging Face 로그인 없이 컨테이너가 시작된다.
+GPU 번호는 대상 서버에 맞게 조정한다.
+
+```bash
+sha256sum -c sam3-api-3.1.tar.zst.sha256
+docker image load -i sam3-api-3.1.tar.zst
+docker run -d --name sam3-api --pull=never --gpus device=0 \
+  -p 127.0.0.1:8000:8000 -e SAM3_SERVICE_MODE=all \
+  -e PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp/sam3-api:rw,noexec,nosuid,nodev,size=8g,mode=0700,uid=10001,gid=10001 \
+  sam3-api:3.1
+curl -i http://127.0.0.1:8000/health/ready
+```
+
+처음에는 모델 로딩 중이라 `503`이 반환될 수 있다. `200`이 되면 입력 이미지와
+비디오를 [HTTP API](API_USAGE.md)로 업로드한다. 위 포트는 호스트의 로컬
+인터페이스에만 공개한다.
 
 ## 실행
 

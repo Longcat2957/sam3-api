@@ -1,11 +1,8 @@
-"""Opt-in GPU parity fixture for the native non-interactive SAM 3 image graph.
+"""Compare SAM 3.1 to the official tri-neck plus Sam3Image and Sam3Processor.
 
-The expected values were captured from the pinned local reference clone at
-``facebookresearch/sam3@46957e47805eaa273f4aa7bbbd25a88bca9108ce`` with the
-same synthetic pixels, 1008px preprocessing, checkpoint, CUDA BF16 autocast,
-and ``confidence_threshold=0``.  This test intentionally needs no upstream
-runtime at execution time: the frozen compact fixture catches drift in the
-reconstructed inference path while Docker stays self-contained.
+Reference a922b94a49a24e442a452361d1cc661bd969d2f4, official SAM 3.1
+detector tensors loaded strictly, torchvision resizing on CPU as in this
+service, then CUDA BF16 inference with a zero score threshold.
 """
 
 from __future__ import annotations
@@ -47,20 +44,20 @@ def test_native_image_grounding_matches_pinned_reference_fixture() -> None:
         result = predictor.predict(state, text="circle", confidence_threshold=0.0)
         top_indices = result.scores.argsort(descending=True)[:3]
 
-        assert built.checkpoint_partition_counts.detector_tensor_count == 1_156
-        assert built.checkpoint_partition_counts.tracker_tensor_count == 309
+        assert built.checkpoint_partition_counts.detector_tensor_count == 1_166
+        assert built.checkpoint_partition_counts.tracker_tensor_count == 457
         assert result.scores.numel() == 200
-        assert int(result.masks.sum()) == 11_281
+        assert int(result.masks.sum()) == 14_509
         torch.testing.assert_close(
             result.scores.float().sum().cpu(),
-            torch.tensor(4.863525),
+            torch.tensor(4.880523681640625),
             atol=2e-4,
             rtol=0,
         )
-        assert top_indices.detach().cpu().tolist() == [144, 157, 3]
+        assert top_indices.detach().cpu().tolist() == [144, 174, 3]
         torch.testing.assert_close(
             result.scores[top_indices].float().cpu(),
-            torch.tensor([0.1738281, 0.0588379, 0.0554199]),
+            torch.tensor([0.169921875, 0.056884765625, 0.055908203125]),
             atol=2e-4,
             rtol=0,
         )
@@ -68,15 +65,15 @@ def test_native_image_grounding_matches_pinned_reference_fixture() -> None:
             result.boxes_xyxy[top_indices].float().cpu(),
             torch.tensor(
                 [
-                    [42.92751, 27.53300, 86.78320, 70.60318],
-                    [55.50129, 29.10460, 84.05013, 66.70660],
-                    [53.28944, 37.44972, 71.29779, 58.69502],
+                    [42.89703, 27.46438, 86.79588, 70.66130],
+                    [55.12070, 33.36134, 76.14116, 58.36050],
+                    [53.61468, 37.98610, 71.56334, 58.68690],
                 ]
             ),
             atol=1e-3,
             rtol=0,
         )
-        assert result.masks[top_indices].sum(dim=(1, 2)).detach().cpu().tolist() == [1189, 413, 218]
+        assert result.masks[top_indices].sum(dim=(1, 2)).detach().cpu().tolist() == [1189, 263, 198]
     finally:
         del result, state, predictor, built
         gc.collect()

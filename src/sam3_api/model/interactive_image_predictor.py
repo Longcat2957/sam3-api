@@ -33,6 +33,7 @@ from .interactive import (
     PointPrompts,
     StaticInteractiveImageSAM,
     StaticInteractiveSAM,
+    merge_boxes_as_point_prompts,
 )
 
 type NumericTensorInput = Tensor | np.ndarray | Sequence[object]
@@ -211,7 +212,7 @@ class Sam3InteractiveImagePredictor:
         previous_masks = self._prepare_previous_masks(previous_mask_logits)
         if points is None and boxes is None and previous_masks is None:
             raise ValueError("at least one point, box, or previous mask prompt is required")
-        prompt_points = self._merge_boxes_as_point_prompts(points, boxes)
+        prompt_points = merge_boxes_as_point_prompts(points, boxes)
 
         with self._inference_context():
             output = self._head().forward(
@@ -373,29 +374,6 @@ class Sam3InteractiveImagePredictor:
             raise ValueError("previous_mask_logits must contain finite values")
         return masks
 
-    @staticmethod
-    def _merge_boxes_as_point_prompts(
-        points: PointPrompts | None,
-        boxes: Tensor | None,
-    ) -> PointPrompts | None:
-        """Match upstream box handling by prepending labels 2/3 to sparse points."""
-        if boxes is None:
-            return points
-        box_coordinates = boxes.reshape(-1, 2, 2)
-        box_labels = torch.tensor([[2, 3]], dtype=torch.long, device=boxes.device).repeat(
-            boxes.size(0),
-            1,
-        )
-        if points is None:
-            return box_coordinates, box_labels
-        point_coordinates, point_labels = points
-        if point_coordinates.size(0) != boxes.size(0):
-            raise ValueError("point and box prompt batches must match")
-        return (
-            torch.cat((box_coordinates, point_coordinates), dim=1),
-            torch.cat((box_labels, point_labels), dim=1),
-        )
-
     def _coerce_tensor(
         self,
         value: NumericTensorInput,
@@ -419,11 +397,15 @@ class Sam3InteractiveImagePredictor:
         """Restore candidate logits to source pixels and retain native low-resolution logits."""
         low_res_masks = output.low_res_masks.float()
         restored_logits = geometry.restore_mask_logits(low_res_masks)
+        # SAM 3.1 emits raw quality logits. Keep thresholding on the API's 0–1 scale.
+        quality = output.iou_predictions
+        if self._head().config.multiplex:
+            quality = quality.float().sigmoid()
         return InteractiveImageResult(
             masks=restored_logits > self.mask_threshold,
             mask_logits=restored_logits,
             low_res_mask_logits=torch.clamp(low_res_masks, min=-32.0, max=32.0),
-            iou_predictions=output.iou_predictions,
+            iou_predictions=quality,
             object_score_logits=output.object_score_logits,
             mask_tokens=output.mask_tokens,
             best_returned_candidate_indices=torch.argmax(output.iou_predictions, dim=-1),

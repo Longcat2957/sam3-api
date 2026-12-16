@@ -16,7 +16,7 @@ from pathlib import Path
 import torch
 from torch import Tensor, nn
 
-from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME
+from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAME
 from sam3_api.model.assets import ModelAssetManifest, ValidatedModelAssets
 from sam3_api.model.checkpoint import (
     CheckpointPartitionCounts,
@@ -24,6 +24,7 @@ from sam3_api.model.checkpoint import (
     load_exact_module_state,
     partition_native_checkpoint,
     read_native_checkpoint,
+    split_multiplex_tracker,
 )
 from sam3_api.model.config import DEFAULT_NATIVE_ARCHITECTURE, NativeModelLoadConfig
 from sam3_api.model.core.decoder import TransformerDecoder, TransformerDecoderLayer
@@ -39,11 +40,11 @@ from sam3_api.model.core.position_encoding import PositionEmbeddingSine
 from sam3_api.model.core.segmentation import PixelDecoder, UniversalSegmentationHead
 from sam3_api.model.image import Sam3Image
 from sam3_api.model.interactive import build_static_interactive_image_sam
-from sam3_api.model.necks import Sam3DualViTDetNeck
+from sam3_api.model.necks import Sam3DualViTDetNeck, Sam3TriViTDetNeck
 from sam3_api.model.text_encoder import VETextEncoder
 from sam3_api.model.tokenizer import NativeClipBpeTokenizer
 from sam3_api.model.vision import ViT
-from sam3_api.model.vl_backbone import SAM3VLBackbone
+from sam3_api.model.vl_backbone import SAM3VLBackbone, SAM3VLBackboneTri
 
 
 class NativeModelBuildError(RuntimeError):
@@ -122,30 +123,28 @@ def build_native_image_model(
 ) -> BuiltImageModel:
     """Build, verify, strict-load, and place the text-grounding image graph.
 
-    The base v1 image profile intentionally excludes SAM-1 point/mask
-    interactivity until the tracker static-head module is attached.  Text and
-    positive/negative detector boxes are fully supported by this graph now.
+    The checkpoint selects the detector neck. Interactive image workers
+    also load the matching prompt and mask decoder and no-memory embedding.
     """
     if config.architecture != DEFAULT_NATIVE_ARCHITECTURE:
-        raise NativeModelBuildError("only the fixed native SAM 3 v1 architecture is supported")
-    if config.checkpoint_filename != DEFAULT_CHECKPOINT_FILENAME:
-        raise NativeModelBuildError(
-            f"native v1 requires checkpoint filename {DEFAULT_CHECKPOINT_FILENAME!r}"
-        )
+        raise NativeModelBuildError("only the fixed native SAM 3 architecture is supported")
+    if config.checkpoint_filename not in (DEFAULT_CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAME):
+        raise NativeModelBuildError(f"unsupported native checkpoint: {config.checkpoint_filename}")
     if config.torch_device.type == "cuda" and not torch.cuda.is_available():
         raise NativeModelBuildError(
             "CUDA model profile requested but torch.cuda.is_available() is false"
         )
 
-    manifest = ModelAssetManifest.load(asset_lock_path)
+    manifest = ModelAssetManifest.load(
+        asset_lock_path, checkpoint_filename=config.checkpoint_filename
+    )
     assets = manifest.validate_directory(
         config.model_directory,
-        required_paths=("sam3.pt", "merges.txt", "vocab.json"),
         verify_hashes=config.verify_asset_hashes,
     )
     tokenizer = NativeClipBpeTokenizer.from_model_directory(assets.model_directory)
     model = _create_native_image_graph(config, tokenizer)
-    state = read_native_checkpoint(assets.path_for("sam3.pt"))
+    state = read_native_checkpoint(assets.path_for(config.checkpoint_filename))
     partitions = partition_native_checkpoint(state)
     report = load_exact_module_state(
         model,
@@ -156,20 +155,29 @@ def build_native_image_model(
             else "native SAM 3 non-interactive image detector"
         ),
         permitted_extra_keys=(
-            () if config.enable_instance_interactivity else _NONINTERACTIVE_SAM2_NECK_EXTRA_KEYS
+            ()
+            if config.multiplex or config.enable_instance_interactivity
+            else _NONINTERACTIVE_SAM2_NECK_EXTRA_KEYS
         ),
     )
     interactive_checkpoint_report: StateDictLoadReport | None = None
     if config.enable_instance_interactivity:
-        interactive_sam = build_static_interactive_image_sam()
+        interactive_sam = build_static_interactive_image_sam(multiplex=config.multiplex)
+        if config.multiplex:
+            head_state, video_state = split_multiplex_tracker(partitions.tracker)
+            head_state["no_mem_embed"] = video_state["interactivity_no_mem_embed"]
+            del video_state
+        else:
+            head_state = _select_static_interactive_tracker_state(partitions.tracker)
         interactive_checkpoint_report = load_exact_module_state(
             interactive_sam,
-            _select_static_interactive_tracker_state(partitions.tracker),
+            head_state,
             module_name="native SAM 3 static image interactive head",
         )
+        del head_state
         model.attach_static_interactive_sam(interactive_sam)
     checkpoint_partition_counts = partitions.counts
-    # The state mapping owns roughly 3.45 GiB on CPU.  Its two partitions
+    # The state mapping owns several GB on CPU. Its two partitions
     # retain the same tensor objects, so both references must disappear before
     # moving the independently loaded module parameters to CUDA.  Keep only
     # count metadata for runtime diagnostics.
@@ -231,13 +239,6 @@ def _create_native_image_graph(
         use_fa3=False,
         use_rope_real=False,
     )
-    visual_neck = Sam3DualViTDetNeck(
-        trunk=vision,
-        position_encoding=position_encoding,
-        d_model=architecture.feature_width,
-        scale_factors=(4.0, 2.0, 1.0, 0.5),
-        add_sam2_neck=config.enable_instance_interactivity,
-    )
     text_encoder = VETextEncoder(
         tokenizer=tokenizer,
         d_model=architecture.feature_width,
@@ -246,10 +247,23 @@ def _create_native_image_graph(
         layers=architecture.text_layers,
         context_length=architecture.text_context_length,
     )
-    backbone = SAM3VLBackbone(visual=visual_neck, text=text_encoder, scalp=1)
+    backbone: SAM3VLBackbone
+    if config.multiplex:
+        tri_neck = Sam3TriViTDetNeck(vision, position_encoding, architecture.feature_width)
+        backbone = SAM3VLBackboneTri(visual=tri_neck, text=text_encoder, scalp=0)
+    else:
+        visual_neck = Sam3DualViTDetNeck(
+            trunk=vision,
+            position_encoding=position_encoding,
+            d_model=architecture.feature_width,
+            add_sam2_neck=config.enable_instance_interactivity,
+        )
+        backbone = SAM3VLBackbone(visual=visual_neck, text=text_encoder, scalp=1)
     transformer = _create_detector_transformer(architecture.feature_width, architecture.image_size)
     geometry_encoder = _create_geometry_encoder(architecture.feature_width)
-    segmentation_head = _create_segmentation_head(architecture.feature_width)
+    segmentation_head = _create_segmentation_head(
+        architecture.feature_width, normalized_residual=not config.multiplex
+    )
     scoring = _create_dot_product_scoring(architecture.feature_width)
     return Sam3Image(
         backbone=backbone,
@@ -383,7 +397,9 @@ def _create_geometry_encoder(feature_width: int) -> SequenceGeometryEncoder:
     )
 
 
-def _create_segmentation_head(feature_width: int) -> UniversalSegmentationHead:
+def _create_segmentation_head(
+    feature_width: int, *, normalized_residual: bool
+) -> UniversalSegmentationHead:
     """Construct the native pixel upsampler and query-conditioned mask head."""
     pixel_decoder = PixelDecoder(
         num_upsampling_stages=3,
@@ -398,6 +414,7 @@ def _create_segmentation_head(feature_width: int) -> UniversalSegmentationHead:
         presence_head=False,
         dot_product_scorer=None,
         act_ckpt=True,
+        normalized_residual=normalized_residual,
         cross_attend_prompt=MultiheadAttention(
             num_heads=8,
             dropout=0,

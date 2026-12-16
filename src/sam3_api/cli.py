@@ -355,7 +355,9 @@ def _run_doctor(namespace: argparse.Namespace) -> int:
         config.model_directory if namespace.model_directory is None else namespace.model_directory
     )
     try:
-        manifest = ModelAssetManifest.load(namespace.asset_lock)
+        manifest = ModelAssetManifest.load(
+            namespace.asset_lock, checkpoint_filename=config.checkpoint_filename
+        )
         validated = manifest.validate_directory(
             model_directory,
             verify_hashes=not namespace.skip_hash,

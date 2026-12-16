@@ -142,6 +142,7 @@ class _FakeTracker:
         self.created: list[_FakeTrackerState] = []
         self.prompts: list[tuple[int, VideoTrackerPrompt]] = []
         self.advances: list[tuple[int, int, str]] = []
+        self.batches: list[tuple[int, ...]] = []
         self.removed: list[int] = []
         self.reset_count = 0
         self.close_count = 0
@@ -167,18 +168,20 @@ class _FakeTracker:
         self.prompts.append((frame.index, prompt))
         return _tracked_object(prompt.object_id, frame)
 
-    def advance_frame(
+    def advance_objects(
         self,
         state: _FakeTrackerState,
         frame: VideoFrame,
-        object_id: int,
+        object_ids: tuple[int, ...],
         *,
         direction: str,
-    ) -> VideoTrackedObject | None:
-        """Record one directional tracker step and emit a deterministic mask."""
-        assert object_id in state.objects
-        self.advances.append((frame.index, object_id, direction))
-        return _tracked_object(object_id, frame)
+    ) -> tuple[VideoTrackedObject, ...]:
+        """Record one directional step and emit deterministic masks in slot order."""
+        self.batches.append(object_ids)
+        for object_id in object_ids:
+            assert object_id in state.objects
+            self.advances.append((frame.index, object_id, direction))
+        return tuple(_tracked_object(object_id, frame) for object_id in object_ids)
 
     def remove_object(self, state: _FakeTrackerState, object_id: int) -> None:
         """Drop one fake tracker object."""
@@ -361,6 +364,21 @@ def test_bidirectional_propagation_uses_disk_backed_reverse_order_and_releases_s
         (3, 1, "forward"),
     ]
     assert service.get_session(session.session_id).has_active_propagation is False
+
+
+def test_multi_object_batch_preserves_selected_order_per_frame() -> None:
+    """The service must pass all IDs to the tracker together, including reverse playback."""
+    service, tracker, _ = _service()
+    session = service.create_session(b"video", "input.mp4")
+    for _ in range(3):
+        service.add_prompt(session.session_id, _new_object_prompt(1))
+    events = list(
+        service.propagate(
+            session.session_id, VideoPropagationInput(direction="both", object_ids=(3, 1))
+        )
+    )
+    assert tracker.batches == [(3, 1)] * 4
+    assert all([obj.object_id for obj in event.objects] == [3, 1] for event in events)
 
 
 def test_propagation_rejects_divergent_or_non_anchor_start_frames() -> None:

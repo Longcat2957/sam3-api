@@ -2,7 +2,7 @@
 
 > English: [README.en.md](README.en.md)
 
-SAM 3 이미지·비디오 추론을 위한 무인증 GPU 마이크로서비스입니다. FastAPI와
+SAM 3.1 이미지·비디오 추론을 위한 무인증 GPU 마이크로서비스입니다. FastAPI와
 동일 코어를 쓰는 CLI를 제공하며, 고정한 upstream 구현을 필요한 추론 경로만
 재구성했습니다. 런타임에 공식 `sam3` 패키지나 Hugging Face 다운로드를 사용하지
 않습니다.
@@ -18,8 +18,25 @@ SAM 3 이미지·비디오 추론을 위한 무인증 GPU 마이크로서비스�
 
 ## 빠른 시작
 
-Python `3.12.13`, `uv`, CUDA가 보이는 NVIDIA GPU, 그리고 로컬
-`huggingface_facebook_sam3/` 모델 자산이 필요합니다.
+Python `3.12.13`, `uv`, CUDA가 보이는 NVIDIA GPU가 필요합니다. 비디오에는
+`ffmpeg` (`-fps_mode` 지원)와 `ffprobe`도 필요합니다.
+
+[facebook/sam3.1](https://huggingface.co/facebook/sam3.1)에서 접근 승인을 받은
+계정으로 가중치(약 3.50 GB)를 한 번 받습니다. 이미 인증했다면 로그인은 건너뛰세요.
+토크나이저와 라이선스는 이 저장소에 포함되어 있습니다.
+
+```bash
+uvx hf auth login
+uvx hf download facebook/sam3.1 sam3.1_multiplex.pt \
+  --revision daa63191845a41281374e725f4c9e51c7a824460 \
+  --local-dir huggingface_facebook_sam3
+python3 scripts/validate_container.py --verify-source-hashes
+```
+
+기본 모델은 모든 모드에서 SAM 3.1입니다. 로컬에 기존 SAM 3.0 가중치가 있으면
+`SAM3_CHECKPOINT_FILENAME=sam3.pt`로 선택할 수 있습니다. Docker에는 3.1만 포함됩니다.
+
+아래 명령은 이미지와 비디오 API를 함께 실행합니다.
 
 ```bash
 uv python install 3.12.13
@@ -79,16 +96,18 @@ curl -sS http://127.0.0.1:8000/v1/images/segmentations \
   반영한 신규 요청 수락 상태입니다. 추론은 ready가 `200`일 때만 보내세요.
 - image/video session ID는 worker-local 순차 정수입니다. OOM 정리나 worker/container 재시작 뒤에는
   session을 복원하지 않으므로 client가 입력을 다시 제출해야 합니다.
-- 로컬 모델 디렉터리에는 `sam3.pt`, `merges.txt`, `vocab.json`, `LICENSE`가 필요합니다.
+- 로컬 모델 디렉터리에는 `sam3.1_multiplex.pt`, `merges.txt`, `vocab.json`, `LICENSE`가 필요합니다.
   파일 hash/provenance는 [models.lock.json](models.lock.json), 라이선스는
   [SAM License](huggingface_facebook_sam3/LICENSE)에 고정되어 있습니다.
 
-품질 검사:
+기본 검사는 아래 명령으로 실행합니다. 마지막 명령은 가중치와 GPU를 사용하는
+이미지·비디오 테스트이며, 실제 MP4 테스트에는 FFmpeg도 필요합니다.
 
 ```bash
 uv run pytest
 uv run ruff check .
 uv run mypy src
+SAM3_RUN_GPU_PARITY=1 uv run pytest tests/gpu
 ```
 
 추가 문서: [API 사용법](docs/API_USAGE.md) · [컨테이너](docs/CONTAINER.md) ·

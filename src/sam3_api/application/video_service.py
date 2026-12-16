@@ -160,9 +160,8 @@ class VideoTracker(Protocol):
     """Native SAM 3 video surface intentionally isolated from HTTP and FFmpeg.
 
     A tracker owns all SAM 3-specific frame embedding and temporal-memory
-    details behind its opaque state object.  ``advance_frame`` is invoked once
-    per emitted decoded frame, object, and concrete direction; it may return
-    ``None`` when no mask should be emitted for that object/frame.
+    details behind its opaque state object. One ordered batch per frame lets
+    the tracker share attention across objects. Absent objects return None.
     """
 
     def create_session(self, probe: VideoProbe) -> object:
@@ -176,15 +175,15 @@ class VideoTracker(Protocol):
     ) -> VideoTrackedObject:
         """Add or refine one object prompt on one decoded source frame."""
 
-    def advance_frame(
+    def advance_objects(
         self,
         state: object,
         frame: VideoFrame,
-        object_id: int,
+        object_ids: tuple[int, ...],
         *,
         direction: TrackerDirection,
-    ) -> VideoTrackedObject | None:
-        """Advance one object through exactly one decoded frame in one direction."""
+    ) -> tuple[VideoTrackedObject | None, ...]:
+        """Advance every selected object on the same decoded frame."""
 
     def remove_object(self, state: object, object_id: int) -> None:
         """Release all tracker state attached to one session-local object ID."""
@@ -867,7 +866,7 @@ class VideoApplicationService:
         direction: TrackerDirection,
         started_at: float,
     ) -> VideoPropagationFrame:
-        """Run one native step per object for a single frame and serialize its masks."""
+        """Run one joint step for a single frame and serialize its masks."""
         value = record.value
 
         def advance_tracker() -> tuple[VideoObjectSegmentation, ...]:
@@ -878,14 +877,12 @@ class VideoApplicationService:
                 if state.cancelled.is_set() or value.closed:
                     raise VideoDecodeCancelled("video propagation was cancelled")
                 objects: list[VideoObjectSegmentation] = []
-                for object_id in object_ids:
+                results = self._tracker.advance_objects(
+                    value.tracker_state, frame, object_ids, direction=direction
+                )
+                for object_id, tracked in zip(object_ids, results, strict=True):
                     result = self._serialize_optional_tracker_object(
-                        self._tracker.advance_frame(
-                            value.tracker_state,
-                            frame,
-                            object_id,
-                            direction=direction,
-                        ),
+                        tracked,
                         expected_object_id=object_id,
                         probe=value.prepared_video.probe,
                     )

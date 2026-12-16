@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Statically validate the offline SAM 3 container packaging contract.
 
-This check intentionally does not build an image or deserialize ``sam3.pt``.
+This check intentionally does not build an image or deserialize ``sam3.1_multiplex.pt``.
 It makes the security-sensitive relationship between the model lock, Docker
 allowlist, Docker ignore rules, and Compose hardening reviewable in CI.  Pass
 ``--verify-source-hashes`` before a release to stream-hash the local artifacts.
@@ -18,7 +18,7 @@ from pathlib import Path
 
 _HASH_CHUNK_BYTES = 1024 * 1024
 _MODEL_DIRECTORY = "huggingface_facebook_sam3"
-_NATIVE_RUNTIME_FILES = ("sam3.pt", "merges.txt", "vocab.json", "LICENSE")
+_NATIVE_RUNTIME_FILES = ("sam3.1_multiplex.pt", "merges.txt", "vocab.json", "LICENSE")
 _TRANSFORMERS_ONLY_FILES = (
     "config.json",
     "tokenizer.json",
@@ -49,7 +49,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--verify-source-hashes",
         action="store_true",
-        help="also stream SHA-256 every local runtime asset (includes sam3.pt)",
+        help="also stream SHA-256 every local runtime asset (includes sam3.1_multiplex.pt)",
     )
     arguments = parser.parse_args(argv)
     root = arguments.root.resolve()
@@ -102,7 +102,7 @@ def _validate_manifest(manifest: Mapping[str, object]) -> dict[str, Mapping[str,
     if not isinstance(raw_excluded_files, list):
         raise ContainerContractError("models.lock.json excluded_source_files must be an array")
     excluded_entries = _entries_by_path(raw_excluded_files, field="excluded_source_files")
-    required_excluded = ("model.safetensors", *_TRANSFORMERS_ONLY_FILES)
+    required_excluded = _TRANSFORMERS_ONLY_FILES
     missing = [name for name in required_excluded if name not in excluded_entries]
     if missing:
         raise ContainerContractError(

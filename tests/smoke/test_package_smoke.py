@@ -14,7 +14,7 @@ def test_package_metadata_is_pinned_to_the_approved_reference() -> None:
     """Package metadata exposes the agreed distribution and upstream revision."""
     assert PACKAGE_NAME == "sam3-api"
     assert PACKAGE_VERSION == "0.1.0"
-    assert UPSTREAM_SAM3_REVISION == "46957e47805eaa273f4aa7bbbd25a88bca9108ce"
+    assert UPSTREAM_SAM3_REVISION == "a922b94a49a24e442a452361d1cc661bd969d2f4"
 
 
 def test_typed_service_error_preserves_a_client_safe_message() -> None:

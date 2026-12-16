@@ -2,7 +2,7 @@
 
 > 한국어: [README.md](README.md)
 
-An unauthenticated GPU microservice for SAM 3 image and video inference. It
+An unauthenticated GPU microservice for SAM 3.1 image and video inference. It
 provides FastAPI and a CLI backed by the same core, reconstructed from the
 pinned upstream implementation with only the required inference paths. It does
 not install the official `sam3` package or download from Hugging Face at runtime.
@@ -21,8 +21,25 @@ not install the official `sam3` package or download from Hugging Face at runtime
 
 ## Quick start
 
-You need Python `3.12.13`, `uv`, a CUDA-visible NVIDIA GPU, and local model
-assets in `huggingface_facebook_sam3/`.
+You need Python `3.12.13`, `uv`, and a CUDA-visible NVIDIA GPU. Video also
+requires `ffmpeg` with `-fps_mode` support and `ffprobe`.
+
+Request access at [facebook/sam3.1](https://huggingface.co/facebook/sam3.1)
+and download the pinned checkpoint (about 3.50 GB) once. Skip the login step
+if already authenticated. The repository includes the tokenizer and license.
+
+```bash
+uvx hf auth login
+uvx hf download facebook/sam3.1 sam3.1_multiplex.pt \
+  --revision daa63191845a41281374e725f4c9e51c7a824460 \
+  --local-dir huggingface_facebook_sam3
+python3 scripts/validate_container.py --verify-source-hashes
+```
+
+All profiles default to SAM 3.1. To reuse an existing local SAM 3.0 checkpoint,
+set `SAM3_CHECKPOINT_FILENAME=sam3.pt`. The Docker image ships only SAM 3.1.
+
+Run both APIs in one worker with the following commands.
 
 ```bash
 uv python install 3.12.13
@@ -85,16 +102,18 @@ For video, multi-object tracking, RLE, NDJSON, and every request schema, see
 - Image/video session IDs are worker-local sequential integers. Sessions are not
   restored after OOM cleanup or a worker/container restart; clients must submit
   the input again.
-- The local model directory requires `sam3.pt`, `merges.txt`, `vocab.json`, and
+- The local model directory requires `sam3.1_multiplex.pt`, `merges.txt`, `vocab.json`, and
   `LICENSE`. File hashes/provenance are pinned in [models.lock.json](models.lock.json),
   and the license is [SAM License](huggingface_facebook_sam3/LICENSE).
 
-Quality checks:
+Run the standard checks below. The last command runs the GPU tests with the
+local weights. The MP4 integration test also requires FFmpeg.
 
 ```bash
 uv run pytest
 uv run ruff check .
 uv run mypy src
+SAM3_RUN_GPU_PARITY=1 uv run pytest tests/gpu
 ```
 
 Further reading: [API usage](docs/API_USAGE.md) · [container](docs/CONTAINER.md) ·

@@ -36,6 +36,29 @@ type HighResolutionFeatures = tuple[Tensor, Tensor]
 """Projected stride-4 and stride-2 feature maps consumed by the mask decoder."""
 
 
+def merge_boxes_as_point_prompts(
+    points: PointPrompts | None,
+    boxes: Tensor | None,
+) -> PointPrompts | None:
+    """Match upstream box handling by prepending labels 2/3 to sparse points."""
+    if boxes is None:
+        return points
+    box_coordinates = boxes.reshape(-1, 2, 2)
+    box_labels = torch.tensor([[2, 3]], dtype=torch.long, device=boxes.device).repeat(
+        boxes.size(0),
+        1,
+    )
+    if points is None:
+        return box_coordinates, box_labels
+    point_coordinates, point_labels = points
+    if point_coordinates.size(0) != boxes.size(0):
+        raise ValueError("point and box prompt batches must match")
+    return (
+        torch.cat((box_coordinates, point_coordinates), dim=1),
+        torch.cat((box_labels, point_labels), dim=1),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class StaticInteractiveSAMConfig:
     """Spatial contract for the checkpoint-compatible static SAM head.
@@ -47,6 +70,7 @@ class StaticInteractiveSAMConfig:
 
     image_embedding_size: tuple[int, int] = (72, 72)
     input_image_size: tuple[int, int] = (1008, 1008)
+    multiplex: bool = False
 
     def __post_init__(self) -> None:
         """Reject spatial layouts that cannot originate from the native stride-14 backbone."""
@@ -799,11 +823,11 @@ class StaticInteractiveSAM(nn.Module):
             iou_head_depth=3,
             iou_head_hidden_dim=256,
             use_high_res_features=True,
-            iou_prediction_use_sigmoid=True,
+            iou_prediction_use_sigmoid=not config.multiplex,
             pred_obj_scores=True,
             pred_obj_scores_mlp=True,
             use_multimask_token_for_obj_ptr=True,
-            dynamic_multimask_via_stability=True,
+            dynamic_multimask_via_stability=not config.multiplex,
             dynamic_multimask_stability_delta=0.05,
             dynamic_multimask_stability_thresh=0.98,
         )
@@ -1059,6 +1083,7 @@ class StaticInteractiveImageSAM(StaticInteractiveSAM):
 
 def build_static_interactive_sam(
     *,
+    multiplex: bool = False,
     image_embedding_size: tuple[
         int,
         int,
@@ -1076,6 +1101,7 @@ def build_static_interactive_sam(
     """
     return StaticInteractiveSAM(
         StaticInteractiveSAMConfig(
+            multiplex=multiplex,
             image_embedding_size=image_embedding_size,
             input_image_size=input_image_size,
         )
@@ -1084,6 +1110,7 @@ def build_static_interactive_sam(
 
 def build_static_interactive_image_sam(
     *,
+    multiplex: bool = False,
     image_embedding_size: tuple[
         int,
         int,
@@ -1102,6 +1129,7 @@ def build_static_interactive_image_sam(
     """
     return StaticInteractiveImageSAM(
         StaticInteractiveSAMConfig(
+            multiplex=multiplex,
             image_embedding_size=image_embedding_size,
             input_image_size=input_image_size,
         )

@@ -273,11 +273,16 @@ orchestrator가 새 process를 시작한다. 이 경우 session, candidate ID, �
 
 ## 비디오 API (`video` 또는 `all` profile)
 
-`video` profile은 local `sam3.pt`의 detector, 148-key static SAM head, 161-key
-temporal memory core를 strict-load한 native tracker를 기동한다. `all` profile은
-이 graph를 image 경로와 공유해 detector/head를 두 번 올리지 않고, 모든 GPU
-작업은 하나의 serialized queue를 공유한다. route와 OpenAPI는 profile에 따라
-실제 mount되므로, `image` worker의 `/openapi.json`에는 아래 video route가 없다.
+`video` 모드는 로컬 `sam3.1_multiplex.pt`에서 검출기 1,166개, 대화형 마스크
+헤드 148개, 추적기 309개의 텐서를 검증하고 로드한다. `all` 모드에서는 이미지
+요청도 같은 검출기, 마스크 헤드, GPU 실행 큐를 사용한다. 기본 `image` 모드에서는
+비디오 경로가 비활성화된다.
+
+SAM 3.1은 마지막 프롬프트 프레임이 같은 객체를 최대 16개씩 묶어 함께 추적한다.
+프롬프트 한 번에 객체 하나를 만들거나 수정한다. 텍스트 프롬프트는 검출 점수가
+가장 높은 후보 하나를 사용한다. 전파 도중 새 객체를 자동으로 등록하지 않는다.
+이미지 보정 및 비디오 추적의 마스크 품질 점수는 sigmoid로 0~1 범위로 변환한다.
+비디오 점수에는 객체 존재 확률도 곱한다.
 
 ```bash
 SAM3_SERVICE_MODE=video \

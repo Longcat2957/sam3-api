@@ -18,11 +18,11 @@ from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME, DEFAULT_MODEL_DIRECT
 
 @dataclass(frozen=True, slots=True)
 class NativeSam3Architecture:
-    """Fixed dimensions of the native SAM 3 v1 model graph.
+    """Fixed dimensions of the shared native SAM 3 detector.
 
     The fields correspond directly to constructors in the pinned reference
     ``model_builder.py``.  They are not user-tunable service settings: changing
-    any value normally makes `sam3.pt` key shapes incompatible.
+    any value normally makes the checkpoint key shapes incompatible.
     """
 
     image_size: int = 1008
@@ -65,7 +65,7 @@ class NativeSam3Architecture:
 
 
 DEFAULT_NATIVE_ARCHITECTURE = NativeSam3Architecture()
-"""The only architecture accepted by the provided native ``sam3.pt`` asset."""
+"""Detector dimensions shared by SAM 3 and SAM 3.1."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +96,11 @@ class NativeModelLoadConfig:
             raise ValueError("native SAM 3 supports only cuda or cpu device strings")
         if parsed_device.type == "cuda" and parsed_device.index not in {None, 0}:
             raise ValueError("one service worker owns one GPU; only cuda or cuda:0 is supported")
+
+    @property
+    def multiplex(self) -> bool:
+        """Select the SAM 3.1 tri-neck and joint video tracker together."""
+        return self.checkpoint_filename == DEFAULT_CHECKPOINT_FILENAME
 
     @property
     def checkpoint_path(self) -> Path:

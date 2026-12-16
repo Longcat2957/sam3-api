@@ -186,6 +186,24 @@ class SAM3VLBackboneTri(SAM3VLBackbone):
             act_ckpt_enable=self.act_ckpt_whole_vision_backbone and self.training,
         )
 
+    def forward_prompt(self, samples: Tensor, *, video: bool = False) -> BackboneOutput:
+        """Present the interactive FPN under the shared image predictor's cache key.
+
+        In the upstream tri-neck, sam2_backbone_out denotes propagation only.
+        A video prompt also needs its final grid to seed the first memory.
+        """
+        output = self.forward_image(samples, need_propagation_out=video)
+        if video:
+            propagation = output["sam2_backbone_out"]
+            output["propagation_grid"] = (
+                propagation["vision_features"],
+                propagation["vision_pos_enc"][-1],
+            )
+        interactive = output.pop("interactive")
+        interactive["backbone_fpn"] = [x.tensors for x in interactive["backbone_fpn"]]
+        output["sam2_backbone_out"] = interactive
+        return output
+
     def _forward_image_tri_no_act_ckpt(
         self,
         samples: Tensor,

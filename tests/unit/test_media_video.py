@@ -234,6 +234,7 @@ def test_iter_frames_yields_ordered_rgb24_arrays_from_ffmpeg_pipe(
     np.testing.assert_array_equal(frames[0].pixels, np.array([[[0, 1, 2], [3, 4, 5]]]))
     np.testing.assert_array_equal(frames[1].pixels, np.array([[[6, 7, 8], [9, 10, 11]]]))
     assert commands[0][0] == "ffmpeg"
+    assert commands[0][commands[0].index("-fps_mode") + 1] == "passthrough"
     assert commands[0][commands[0].index("-pix_fmt") :][0:2] == ["-pix_fmt", "rgb24"]
     assert commands[0][commands[0].index("-f") :][0:2] == ["-f", "rawvideo"]
     assert process.poll() == 0

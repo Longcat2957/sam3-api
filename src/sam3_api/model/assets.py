@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Self
 
+from sam3_api.constants import DEFAULT_CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAME
+
 _LOCK_SCHEMA_VERSION = 1
 _SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
 _HASH_CHUNK_BYTES = 1024 * 1024
@@ -81,9 +83,8 @@ class ValidatedModelAssets:
 class ModelAssetManifest:
     """Parsed and schema-checked version of the repository asset lock file.
 
-    The lock deliberately lists only files that the native v1 runtime needs.
-    In particular, a Transformers-format alternative checkpoint is not an
-    implicit fallback and is not accepted as a substitute for ``sam3.pt``.
+    Only one native checkpoint is required. The legacy digest is used only
+    when the caller explicitly selects the original SAM 3 graph.
     """
 
     lock_path: Path
@@ -91,11 +92,12 @@ class ModelAssetManifest:
     runtime_files: tuple[ModelAsset, ...]
 
     @classmethod
-    def load(cls, lock_path: Path) -> Self:
+    def load(cls, lock_path: Path, *, checkpoint_filename: str | None = None) -> Self:
         """Read and validate a version-1 ``models.lock.json`` file.
 
         Args:
             lock_path: Explicit path to the lock file copied with the service.
+            checkpoint_filename: Select the corresponding pinned native checkpoint.
 
         Raises:
             ModelAssetError: If the file cannot be read or violates the narrow
@@ -126,6 +128,14 @@ class ModelAssetManifest:
         raw_runtime_files = document.get("runtime_files")
         if not isinstance(raw_runtime_files, list) or not raw_runtime_files:
             raise ModelAssetError("runtime_files must be a non-empty JSON array")
+        if checkpoint_filename == LEGACY_CHECKPOINT_FILENAME:
+            legacy = _require_mapping(document.get("legacy_checkpoint"), "legacy_checkpoint")
+            raw_runtime_files = [
+                legacy
+                if _require_mapping(item, "runtime file").get("path") == DEFAULT_CHECKPOINT_FILENAME
+                else item
+                for item in raw_runtime_files
+            ]
 
         parsed_files: list[ModelAsset] = []
         known_paths: set[PurePosixPath] = set()
@@ -164,6 +174,13 @@ class ModelAssetManifest:
                 )
             )
 
+        if (
+            checkpoint_filename is not None
+            and PurePosixPath(checkpoint_filename) not in known_paths
+        ):
+            raise ModelAssetError(
+                f"checkpoint is not listed in models.lock.json: {checkpoint_filename}"
+            )
         return cls(
             lock_path=resolved_lock_path,
             model_directory_name=directory_name,

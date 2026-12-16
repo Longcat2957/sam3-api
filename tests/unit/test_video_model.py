@@ -115,7 +115,7 @@ class _FakeManifest:
     """Asset manifest stand-in that keeps the builder's offline boundary intact."""
 
     @classmethod
-    def load(cls, _: Path) -> _FakeManifest:
+    def load(cls, _: Path, *, checkpoint_filename: str) -> _FakeManifest:
         """Return one manifest without reading the filesystem."""
         return cls()
 
@@ -182,7 +182,9 @@ def test_builder_strict_loads_detector_and_both_tracker_partitions_with_mock_sta
     monkeypatch.setattr(video_model, "read_native_checkpoint", lambda _: checkpoint_state)
 
     built = build_native_video_tracker_model(
-        NativeModelLoadConfig(device="cpu", verify_asset_hashes=False),
+        NativeModelLoadConfig(
+            device="cpu", checkpoint_filename="sam3.pt", verify_asset_hashes=False
+        ),
         asset_lock_path=Path("synthetic.lock.json"),
     )
 
