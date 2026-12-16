@@ -8,7 +8,7 @@ ARG PYTHON_VERSION=3.12.13
 
 FROM ${UV_IMAGE} AS uv
 
-FROM ${CUDA_RUNTIME_IMAGE} AS builder
+FROM ${CUDA_RUNTIME_IMAGE} AS dependencies
 
 ARG PYTHON_VERSION
 
@@ -32,10 +32,13 @@ RUN apt-get update \
 WORKDIR /app
 
 # Keep dependency resolution cacheable until application source changes.
-COPY pyproject.toml uv.lock .python-version README.md ./
+COPY pyproject.toml uv.lock .python-version ./
 RUN uv python install "${PYTHON_VERSION}" \
     && uv sync --locked --no-dev --no-install-project --python "${PYTHON_VERSION}"
 
+FROM dependencies AS builder
+
+COPY README.md ./
 COPY src ./src
 RUN uv sync --locked --no-dev --no-editable --python "${PYTHON_VERSION}" \
     && uv pip check --python /app/.venv/bin/python
@@ -109,7 +112,12 @@ COPY --from=asset-verifier --chown=0:0 /opt/sam3-assets/model/ /app/models/
 RUN python -m sam3_api.cli doctor \
     --asset-lock /app/models.lock.json \
     --model-directory /app/models > /dev/null \
-    && chmod 0555 /app/models
+    && chmod 0555 /app/models \
+    && chmod 1777 /tmp/sam3-api \
+    && python -c "import sam3_api.main; import sam3_api.labeling.server"
+
+# Bind the host dataset here. A host UID may run the worker for write access.
+ENV SAM3_WORKSPACE=/data PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api
 
 USER sam3:sam3
 

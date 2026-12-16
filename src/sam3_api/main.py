@@ -8,8 +8,14 @@ those steps inside FastAPI lifespan startup.
 
 from __future__ import annotations
 
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
 from starlette.types import Lifespan
 
 from sam3_api.api.images import ImageApiService, create_images_router
@@ -121,20 +127,50 @@ def create_production_app() -> FastAPI:
     config = RuntimeConfig.from_environ()
     metrics = MetricsRegistry()
     lifecycle = NativeRuntimeLifecycle(config, metrics=metrics)
-    image_service: ImageApiService | None = None
+    image_service: NativeImageApiServiceProxy | None = None
     video_service: VideoApiService | None = None
     if config.service_mode in {ServiceMode.IMAGE, ServiceMode.ALL}:
         image_service = NativeImageApiServiceProxy(lifecycle)
     if config.service_mode in {ServiceMode.VIDEO, ServiceMode.ALL}:
         video_service = NativeVideoApiServiceProxy(lifecycle)
-    return create_app(
+    if image_service is None:
+        return create_app(
+            config=config,
+            lifecycle=lifecycle,
+            video_service=video_service,
+            metrics=metrics,
+            lifespan=native_lifespan,
+        )
+
+    from sam3_api.labeling.backend import ImageBackend
+    from sam3_api.labeling.labeler import Labeler
+    from sam3_api.labeling.server import make_server
+
+    workspace = Path(os.environ.get("SAM3_WORKSPACE", "/data"))
+    server = make_server(Labeler(workspace, ImageBackend(image_service, lifecycle)))
+    mcp_http = server.streamable_http_app(
+        streamable_http_path="/mcp", stateless_http=True, json_response=True
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        # Nested ASGI apps don't receive their own startup/shutdown events.
+        async with native_lifespan(application), server.session_manager.run():
+            yield
+
+    application = create_app(
         config=config,
         lifecycle=lifecycle,
         image_service=image_service,
         video_service=video_service,
         metrics=metrics,
-        lifespan=native_lifespan,
+        lifespan=lifespan,
     )
+    # Dispatch the exact URL without a trailing-slash redirect or a catch-all mount.
+    application.router.routes.append(
+        Route("/mcp", mcp_http, methods=["GET", "POST", "DELETE"], include_in_schema=False)
+    )
+    return application
 
 
 def _install_error_handlers(application: FastAPI) -> None:

@@ -43,6 +43,8 @@ Thumbs.db
 
 # One-off local inference inputs, overlays, and streamed demo results
 demo-output/
+sam3-output/
+/data/
 
 # User-provided model assets stay local. Docker has its own explicit allowlist
 # for the four native runtime files, while models.lock.json retains provenance.

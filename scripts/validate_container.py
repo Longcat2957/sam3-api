@@ -180,6 +180,8 @@ def _validate_dockerfile(dockerfile_path: Path) -> None:
         "uv sync --locked --no-dev --no-editable",
         'uv python install "${PYTHON_VERSION}"',
         "uv pip check --python /app/.venv/bin/python",
+        "SAM3_WORKSPACE=/data",
+        "sam3_api.labeling.server",
         "ffmpeg",
         "SAM3_MODEL_DIRECTORY=/app/models",
         "USER sam3:sam3",
@@ -211,6 +213,8 @@ def _validate_dockerignore(dockerignore_path: Path) -> None:
     """Check deny-by-default model context rules and the native allowlist."""
     dockerignore = dockerignore_path.read_text(encoding="utf-8")
     required_fragments = (
+        "data/",
+        "sam3-output/",
         f"{_MODEL_DIRECTORY}/*",
         f"{_MODEL_DIRECTORY}/model.safetensors",
         *(f"!{_MODEL_DIRECTORY}/{name}" for name in _NATIVE_RUNTIME_FILES),
@@ -222,6 +226,8 @@ def _validate_compose(compose_path: Path) -> None:
     """Check the example keeps GPU ownership, restart, and scratch controls visible."""
     compose = compose_path.read_text(encoding="utf-8")
     required_fragments = (
+        "127.0.0.1:8000:8000",
+        "target: /data",
         "gpus:",
         "driver: nvidia",
         "count: 1",

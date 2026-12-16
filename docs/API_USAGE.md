@@ -5,16 +5,19 @@
 route만, `all`은 둘 다 노출한다. GPU worker가 준비되기 전에는 추론을 보내지
 말고 `/health/ready`가 `200`인지 먼저 확인한다.
 
-인증, 사용자별 권한, 외부 URL 입력, MCP/agent adapter는 제공하지 않는다.
+GPU 서비스는 인증, 사용자별 권한, 외부 URL 입력을 제공하지 않는다.
+`image`와 `all` 모드는 [이미지 라벨링 MCP](AGENT_LABELING.md)도 제공한다.
+`/mcp`는 Streamable HTTP용 ASGI 경로이며 REST OpenAPI 문서에는 포함되지 않는다.
+라벨링하려면 데이터셋을 `/data`에 연결한다.
 사설 ingress 또는 network policy 뒤에서 운영하고, session ID를 권한 토큰으로
 취급하지 않는다.
 
 ## OpenAPI와 기동
 
-프로젝트 루트에서 로컬 자산과 CUDA가 보이는 환경으로 서버를 시작한다.
+GPU가 연결된 Docker에서 서버를 시작한다. 자세한 설정은 [컨테이너 안내](CONTAINER.md)를 참고한다.
 
 ```bash
-uv run uvicorn sam3_api.main:app --host 0.0.0.0 --port 8000
+docker run --rm --gpus device=0 -p 127.0.0.1:8000:8000 sam3-api:3.1
 ```
 
 FastAPI는 실제 route/schema로 다음 문서를 자동 생성한다.
@@ -285,8 +288,8 @@ SAM 3.1은 마지막 프롬프트 프레임이 같은 객체를 최대 16개씩 
 비디오 점수에는 객체 존재 확률도 곱한다.
 
 ```bash
-SAM3_SERVICE_MODE=video \
-  uv run uvicorn sam3_api.main:app --host 0.0.0.0 --port 8000
+docker run --rm --gpus device=0 -p 127.0.0.1:8000:8000 \
+  -e SAM3_SERVICE_MODE=video sam3-api:3.1
 # Use SAM3_SERVICE_MODE=all when one worker must expose both route groups.
 ```
 
@@ -378,7 +381,7 @@ only when it equals the same anchor. A mixed-anchor object set or arbitrary
 start index is rejected with `422`, rather than silently fabricating temporal
 history. Propagate each anchor group separately after adding/refining prompts.
 
-### Python client and local CLI
+### Python client and Docker CLI
 
 The following client consumes the response without buffering the complete
 NDJSON stream.
@@ -421,16 +424,12 @@ finally:
     requests.delete(f"{base_url}/v1/videos/sessions/{session_id}", timeout=30)
 ```
 
-For an offline, one-shot local diagnostic, the CLI uses the same lifecycle and
-application adapter rather than starting an HTTP client. stdout is NDJSON and
-stderr is reserved for diagnostics.
+For a standalone video check, use a free GPU and mount the current folder read-only.
+The CLI writes NDJSON to stdout and diagnostics to stderr.
 
 ```bash
-uv run python -m sam3_api.cli video track ./clip.mp4 \
+docker run --rm --gpus device=0 --network none \
+  --mount "type=bind,src=$PWD,dst=/data,readonly" \
+  --entrypoint python sam3-api:3.1 -m sam3_api.cli video track /data/clip.mp4 \
   --frame 0 --text "person" --direction both > tracked.ndjson
 ```
-
-The implementation is available for native video workers, but it is not yet a
-release acceptance claim: final upstream golden parity, long-running
-cancel/fault/soak measurements, and full offline GPU Docker validation remain
-pending.

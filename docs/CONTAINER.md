@@ -1,8 +1,14 @@
 # SAM 3.1 컨테이너 실행
 
-[가중치 다운로드 절차](../README.md#빠른-시작)에 따라 빌드 전에 모델을 준비한다. 빌드 context의
+`sam3-api:3.1`에 가중치와 GPU API가 포함되어 있다. 같은 FastAPI worker가
+`/mcp`에서 Streamable HTTP와 사용 지침을 제공한다. 이미지가 있다면
+[데이터셋 연결과 MCP 설정](AGENT_LABELING.md)부터 진행한다.
+
+## 모델 자산
+
+[가중치 다운로드 절차](../README.md#직접-빌드하는-경우)에 따라 빌드 전에 모델을 준비한다. 빌드 context의
 `huggingface_facebook_sam3/`에서 검증된 네이티브 자산만 복사하고, 최종
-stage에는 다음 네 파일만 둔다.
+stage의 `/app/models/`에는 다음 네 파일만 둔다.
 
 | 파일 | 용도 |
 |---|---|
@@ -31,7 +37,7 @@ lock의 byte size와 SHA-256을 각각 검증한다. 이 검증은 checkpoint를
 
 의존성 baseline은 Python `3.12.13`, `torch==2.10.0+cu128`,
 `torchvision==0.25.0+cu128`이다. Docker builder는 host `.venv`를 복사하지
-않고 committed `uv.lock`으로 이 환경을 새로 만든다.
+않고 저장소의 `uv.lock`으로 REST, MCP, 라벨링 CLI 의존성을 한 환경에 설치한다.
 
 ## 이미지 빌드
 
@@ -43,43 +49,15 @@ lock의 byte size와 SHA-256을 각각 검증한다. 이 검증은 checkpoint를
 docker build -t sam3-api:3.1 -t sam3-api:local .
 ```
 
-Dockerfile의 기본 CUDA와 uv image는 각각 manifest-list digest로 고정되어 있다.
-새 base image가 필요하면 tag만 바꾸지 말고, 승인한 immutable digest를 review한
-뒤 build argument와 릴리스 기록을 함께 갱신한다. 두 CUDA stage는 같은 image를
-사용해야 managed Python/venv의 glibc 환경이 달라지지 않는다.
+최종 이미지에는 빌드용 uv, 의존성 캐시, 호스트 가상환경을 복사하지 않는다.
+기본 명령은 단일 GPU worker를 시작하고 MCP와 CLI는 같은 컨테이너의 API를 사용한다.
+
+## Docker 실행
+
+[이미지 라벨링](AGENT_LABELING.md)에는 작업 폴더를 `/data`로 연결한다.
+아래 예시는 HTTP API만 실행할 때 사용한다. GPU 번호는 환경에 맞게 조정한다.
 
 ```bash
-docker build \
-  --build-arg CUDA_RUNTIME_IMAGE='nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04@sha256:ac55d124da4882b497f732d8dfd9a702d5447a5f29d08d56da6f64f0a1eb34bc' \
-  --build-arg UV_IMAGE='ghcr.io/astral-sh/uv:0.11.29@sha256:eb2843a1e56fd9e30c7276ce1a52cba86e64c7b385f5e3279a0e08e02dd058fc' \
-  -t registry.example/sam3-api:<release> .
-```
-
-최종 stage에는 `uv`, dependency cache, host `.venv`, test/dev package,
-모델 원본의 Transformers artifacts를 복사하지 않는다. 다만 `sam3.1_multiplex.pt`
-하나가 약 3.50 GB이므로 이미지 크기와 registry transfer 시간은 운영
-용량 계획에 포함해야 한다.
-
-## 가중치를 포함한 이미지 파일로 옮기기
-
-빌드한 서버에서 프로젝트 루트를 기준으로 실행한다. `dist/`는 Git과 Docker
-빌드 컨텍스트에서 제외된다. 파일에는 모델 가중치가 포함되므로 접근 권한을
-관리한다.
-
-```bash
-mkdir -p dist
-docker image save sam3-api:3.1 | zstd -T4 -3 -o dist/sam3-api-3.1.tar.zst
-(cd dist && sha256sum sam3-api-3.1.tar.zst > sam3-api-3.1.tar.zst.sha256)
-```
-
-대상 서버에는 Docker와 GPU 드라이버, NVIDIA Container Toolkit이 필요하다.
-압축 파일과 체크섬 파일을 같은 디렉터리에 두고 아래 명령을 실행한다.
-소스 코드, 모델 볼륨, Hugging Face 로그인 없이 컨테이너가 시작된다.
-GPU 번호는 대상 서버에 맞게 조정한다.
-
-```bash
-sha256sum -c sam3-api-3.1.tar.zst.sha256
-docker image load -i sam3-api-3.1.tar.zst
 docker run -d --name sam3-api --pull=never --gpus device=0 \
   -p 127.0.0.1:8000:8000 -e SAM3_SERVICE_MODE=all \
   -e PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api \
@@ -93,16 +71,23 @@ curl -i http://127.0.0.1:8000/health/ready
 비디오를 [HTTP API](API_USAGE.md)로 업로드한다. 위 포트는 호스트의 로컬
 인터페이스에만 공개한다.
 
-## 실행
+## Docker Compose
 
 Docker Compose v2와 NVIDIA Container Toolkit이 준비된 GPU host에서는 다음
 예제를 쓴다.
 
 ```bash
-docker compose up --build
+mkdir -p data
+SAM3_DATA_DIR="$PWD/data" SAM3_UID="$(id -u)" SAM3_GID="$(id -g)" docker compose up -d --build
 curl -fsS http://127.0.0.1:8000/health/live
 curl -i http://127.0.0.1:8000/health/ready
 ```
+
+`SAM3_DATA_DIR`의 기본값은 `./data`이며 컨테이너의 `/data`에 연결된다.
+`SAM3_UID`와 `SAM3_GID`는 기본값이 각각 10001이다. 호스트 사용자로 실행하면
+결과물을 해당 사용자가 직접 읽고 수정할 수 있다. Compose의 기본 포트는
+`127.0.0.1:8000`에만 공개된다. `image` 또는 `all` 모드로 실행한 뒤
+[라벨링 가이드](AGENT_LABELING.md)에 따라 MCP URL을 한 번 등록한다.
 
 [`compose.yaml`](../compose.yaml)은 GPU 한 장을 단일 Uvicorn worker에 주고,
 read-only root filesystem과 `/tmp/sam3-api` 8 GiB tmpfs를 쓴다. 이 scratch는
@@ -137,19 +122,6 @@ process가 살아 있는지만 표현한다. 트래픽을 받을 수 있는지�
 `/health/ready`가 `200`인지로 판정한다. checkpoint hash 검증, CUDA probe,
 model load 또는 warm-up이 끝나지 않은 상태는 readiness가 열리면 안 된다.
 
-Kubernetes를 쓰는 경우 같은 의미를 다음처럼 명시한다.
-
-```yaml
-startupProbe:
-  httpGet: {path: /health/live, port: 8000}
-  periodSeconds: 10
-  failureThreshold: 60
-livenessProbe:
-  httpGet: {path: /health/live, port: 8000}
-readinessProbe:
-  httpGet: {path: /health/ready, port: 8000}
-```
-
 복구 불가능한 CUDA error는 worker가 non-zero로 종료해야 한다. `restart:
 unless-stopped`와 Docker의 backoff가 새 process/CUDA context를 시작하고,
 새 process가 hash→load→warm-up을 통과한 뒤 readiness를 연다. 기존 image/video
@@ -167,17 +139,3 @@ tracked object `16`개다. `SAM3_MAX_IMAGE_BATCH_ITEMS`,
 `SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`, `SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`으로
 target GPU와 worker RAM에 맞게 조정하며, 실제 선택값은 `/v1/runtime`에서
 확인한다.
-
-## 릴리스 확인 항목
-
-```bash
-python scripts/validate_container.py --verify-source-hashes
-docker compose config
-# 실제 image build 후: model allowlist와 provenance를 다시 확인
-docker run --rm --entrypoint /bin/sh sam3-api:local -c \
-  'test ! -e /app/models/model.safetensors && ls -l /app/models /app/models.lock.json'
-```
-
-실제 GPU image/video smoke, OOM/CUDA fault restart RTO, SBOM/취약점 scan, OCI
-image digest 기록은 릴리스 인수 단계다. 이 문서는 그 단계의 offline packaging
-및 process-supervision 기반을 제공한다.

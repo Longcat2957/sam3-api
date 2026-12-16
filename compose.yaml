@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     image: sam3-api:local
+    user: "${SAM3_UID:-10001}:${SAM3_GID:-10001}"
     init: true
     restart: unless-stopped
     stop_grace_period: 45s
@@ -12,7 +13,11 @@ services:
         count: 1
         capabilities: [gpu]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - type: bind
+        source: ${SAM3_DATA_DIR:-./data}
+        target: /data
     environment:
       SAM3_SERVICE_MODE: ${SAM3_SERVICE_MODE:-image}
       PYTORCH_KERNEL_CACHE_PATH: /tmp/sam3-api
@@ -32,7 +37,7 @@ services:
     cap_drop:
       - ALL
     tmpfs:
-      - /tmp/sam3-api:rw,noexec,nosuid,nodev,size=8589934592,mode=0700,uid=10001,gid=10001
+      - /tmp/sam3-api:rw,noexec,nosuid,nodev,size=8589934592,mode=0700,uid=${SAM3_UID:-10001},gid=${SAM3_GID:-10001}
     healthcheck:
       test:
         - CMD

@@ -17,6 +17,10 @@ __pycache__/
 .env
 .env.*
 demo-output/
+sam3-output/
+data/
+**/__pycache__/
+**/*.py[cod]
 
 # Tests, development documentation, and reference fixtures are not installed
 # into the production image. Dockerfile copies its build inputs explicitly.
