@@ -11,12 +11,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Lifespan
 
 from sam3_api.api.images import ImageApiService, create_images_router
+from sam3_api.api.invoke import sync_request
 from sam3_api.api.jobs import create_jobs_router
 from sam3_api.api.lifecycle import InMemoryRuntimeLifecycle, RuntimeLifecycle
 from sam3_api.api.operational import create_operational_router
@@ -113,13 +114,22 @@ def create_app(
                 image_service,
                 max_batch_items=effective_config.max_image_batch_items,
                 max_batch_upload_bytes=effective_config.max_image_batch_upload_bytes,
-            )
+            ),
+            dependencies=[Depends(sync_request)],
         )
     if video_service is not None:
-        application.include_router(create_videos_router(video_service))
+        application.include_router(
+            create_videos_router(video_service), dependencies=[Depends(sync_request)]
+        )
     if image_service is not None or video_service is not None:
         application.include_router(
-            create_jobs_router(effective_config, effective_lifecycle, image_service, video_service)
+            create_jobs_router(
+                effective_config,
+                effective_lifecycle,
+                image_service,
+                video_service,
+                effective_metrics,
+            )
         )
     _install_error_handlers(application)
     return application
@@ -210,7 +220,11 @@ def _status_for_error(code: ErrorCode) -> int:
         return status.HTTP_409_CONFLICT
     if code in {ErrorCode.GPU_RECOVERING, ErrorCode.MODEL_UNAVAILABLE}:
         return status.HTTP_503_SERVICE_UNAVAILABLE
-    if code is ErrorCode.REQUEST_REJECTED:
+    if code is ErrorCode.EXECUTION_TIMEOUT:
+        return status.HTTP_504_GATEWAY_TIMEOUT
+    if code is ErrorCode.CANCELLED:
+        return status.HTTP_409_CONFLICT
+    if code in (ErrorCode.REQUEST_REJECTED, ErrorCode.QUEUE_TIMEOUT):
         return status.HTTP_429_TOO_MANY_REQUESTS
     return status.HTTP_503_SERVICE_UNAVAILABLE
 

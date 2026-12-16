@@ -296,3 +296,257 @@ def test_active_video_cancellation_and_shutdown(shutdown):
         assert len(images.calls) == (0 if shutdown else 1)
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_idempotency_compares_content_and_replays_at_capacity():
+    """Concurrent replays share one execution, and deletion releases the key."""
+
+    async def run():
+        images = _Images()
+        async with _client(images=images, max_jobs=1) as client:
+
+            async def submit(payload=b"img", prompt='{"text":"car"}', key="unit-key"):
+                return await client.post(
+                    IMAGE,
+                    files={"image": ("a.png", payload)},
+                    data={"request_json": prompt},
+                    headers={"Idempotency-Key": key},
+                )
+
+            results = await asyncio.gather(*(submit() for _ in range(6)))
+            assert {r.status_code for r in results} == {202}
+            path = results[0].headers["location"]
+            assert {r.headers["location"] for r in results} == {path}
+            await _wait(client, path)
+            assert (await submit(prompt='{ "text": "car" }')).headers["location"] == path
+            assert (await submit(b"other")).status_code == 409
+            assert (await submit(prompt='{"text":"dog"}')).status_code == 409
+            assert (await submit(key="second")).status_code == 429
+            assert (await submit(key="x" * 129)).status_code == 422
+            assert len(images.calls) == 1
+            await client.delete(path)
+            new = await submit()
+            assert new.headers["location"] != path
+            await _wait(client, new.headers["location"])
+            assert len(images.calls) == 2
+
+    asyncio.run(run())
+
+
+def test_transient_retries_are_bounded_and_never_repeat_completed_items():
+    """Retry only pre-execution admission, exposing counts and retaining no partial output."""
+    from sam3_api.errors import TransientAdmissionError
+
+    class Intermittent(_Images):
+        def segment(self, image, prompt):
+            if image == b"always" or (image == b"once" and len(self.calls) == 1):
+                self.calls.append((image, prompt.text))
+                raise TransientAdmissionError(ErrorCode.REQUEST_REJECTED, "busy", retryable=True)
+            return super().segment(image, prompt)
+
+    async def run():
+        service = Intermittent()
+        async with _client(images=service, job_max_retries=1) as client:
+            job = (await _batch(client, b"start", b"once")).headers["location"]
+            info = await _wait(client, job)
+            assert info["retries"] == 1 and info["completed"] == 2
+            assert [call[0] for call in service.calls] == [b"start", b"once", b"once"]
+            fail = (await _image(client, b"always")).headers["location"]
+            assert (await _wait(client, fail, "failed"))["retries"] == 1
+            assert len(service.calls) == 5
+            metrics = (await client.get("/metrics")).text
+            assert "sam3_api_job_retries_total 2" in metrics
+            assert 'sam3_api_jobs{status="failed"} 1' in metrics
+            assert 'sam3_api_job_failures_total{code="request_rejected"} 1' in metrics
+            assert fail.split("/")[-1] not in metrics
+
+    asyncio.run(run())
+
+
+def test_expires_waiting_job_and_discards_overdue_result():
+    """Pending work times out even while a previous operation is still blocked."""
+
+    async def run():
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        class Hanging(_Images):
+            async def segment(self, image, prompt):
+                started.set()
+                await release.wait()
+                return super().segment(image, prompt)
+
+        images = Hanging()
+        async with _client(images=images, async_wait_seconds=0.1, job_timeout_seconds=0.05) as c:
+            running = (await _image(c)).headers["location"]
+            await asyncio.wait_for(started.wait(), 1)
+            try:
+                waiting = (await _image(c)).headers["location"]
+                queued = await _wait(c, waiting, "failed")
+                assert queued["error"]["code"] == "queue_timeout"
+            finally:
+                release.set()
+            failed = await _wait(c, running, "failed")
+            assert failed["error"]["code"] == "execution_timeout"
+            assert (await c.get(running + "/result")).status_code == 409
+            assert len(images.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_background_submission_survives_a_full_synchronous_gpu_queue():
+    """Carry the background context across ASGI and the native worker thread boundary."""
+    from sam3_api.runtime.metrics import MetricsRegistry
+    from sam3_api.runtime.scheduler import SerializedGpuExecutor
+
+    async def run():
+        metrics = MetricsRegistry()
+        executor = SerializedGpuExecutor(RuntimeConfig(), metrics)
+        entered, release = threading.Event(), threading.Event()
+
+        class Shared(_Images):
+            def segment(self, image, prompt):
+                def operation():
+                    if image == b"block":
+                        entered.set()
+                        assert release.wait(4)
+                    return _Images.segment(self, image, prompt)
+
+                return executor.run(operation)
+
+        async def wait_lane(lane):
+            async with asyncio.timeout(2):
+                while f'sam3_api_gpu_waiting{{lane="{lane}"}} 1' not in (
+                    metrics.render_prometheus().decode()
+                ):
+                    await asyncio.sleep(0.005)
+
+        service = Shared()
+        async with _client(images=service) as client:
+
+            async def sync(payload):
+                return await client.post(
+                    "/v1/images/segmentations",
+                    files={"image": ("a.png", payload)},
+                    data={"request_json": '{"text":"car"}'},
+                )
+
+            first = asyncio.create_task(sync(b"block"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                second = asyncio.create_task(sync(b"second"))
+                await wait_lane("sync")
+                assert (await sync(b"reject")).status_code == 429
+                response = await _image(client, b"job")
+                assert response.status_code == 202
+                job = response.headers["location"]
+                await wait_lane("async")
+                assert (await client.get(job + "/result")).status_code == 202
+                assert (await client.get("/health/ready")).status_code == 200
+            finally:
+                release.set()
+            assert (await first).status_code == (await second).status_code == 200
+            assert (await _wait(client, job))["retries"] == 0
+            assert [x[0] for x in service.calls] == [b"block", b"second", b"job"]
+
+    asyncio.run(run())
+
+
+def test_sync_batch_stops_on_timeout_or_disconnect(monkeypatch):
+    """Only the native call in flight runs to completion after abandonment."""
+    from fastapi import Request
+
+    class Slow(_Images):
+        async def segment(self, image, prompt):
+            await asyncio.sleep(0.16)
+            return super().segment(image, prompt)
+
+    async def run():
+        async def request(client):
+            return await client.post(
+                "/v1/image-batches/segmentations",
+                files=[("images", ("a.png", p)) for p in [b"first", b"next"]],
+                data={"requests_json": '[{"text":"car"},{"text":"car"}]'},
+            )
+
+        async def disconnected(_request):
+            return True
+
+        images = Slow()
+        async with _client(images=images, sync_timeout_seconds=0.05) as client:
+            response = await request(client)
+            assert response.status_code == 504
+            assert response.json()["error"]["code"] == "execution_timeout"
+        monkeypatch.setattr(Request, "is_disconnected", disconnected)
+        async with _client(images=images) as client:
+            assert (await request(client)).json()["error"]["code"] == "cancelled"
+            job = (await _image(client)).headers["location"]
+            await _wait(client, job)
+        assert [x[0] for x in images.calls] == [b"first", b"first", b"image"]
+
+    asyncio.run(run())
+
+
+def test_idempotency_covers_ordered_batches_video_sessions_and_cross_route_reuse():
+    """Bind a key to the full ordered batch or the exact prompted video request."""
+
+    async def run():
+        service = _Videos()
+        async with _client(images=_Images(), videos=service) as c:
+
+            async def batch(*payloads):
+                return await c.post(
+                    BATCH,
+                    headers={"Idempotency-Key": "batch"},
+                    files=[("images", ("a.png", item)) for item in payloads],
+                    data={"requests_json": '[{"text":"dog"},{"text":"dog"}]'},
+                )
+
+            first = await batch(b"one", b"two")
+            assert first.status_code == 202
+            assert (await batch(b"one", b"two")).headers["location"] == first.headers["location"]
+            assert (await batch(b"two", b"one")).status_code == 409
+
+            async def video(path=VIDEO, key="video", direction="forward"):
+                return await c.post(
+                    path, headers={"Idempotency-Key": key}, json={"direction": direction}
+                )
+
+            assert (await video(key="batch")).status_code == 409
+            job = (await video()).headers["location"]
+            await _wait(c, job)
+            assert (await video()).headers["location"] == job
+            assert (await video(VIDEO.replace("/12/", "/13/"))).status_code == 409
+            assert (await video(direction="backward")).status_code == 409
+            assert service.closed == ["sync"]
+
+    asyncio.run(run())
+
+
+def test_cancel_during_retry_backoff_and_disable_retries():
+    """Retry delays yield to cancellation, even if the advice is to wait much longer."""
+    from sam3_api.errors import TransientAdmissionError
+
+    async def run():
+        attempted = asyncio.Event()
+
+        class Rejected(_Images):
+            async def segment(self, image, prompt):
+                self.calls.append(image)
+                attempted.set()
+                raise TransientAdmissionError(
+                    ErrorCode.GPU_RECOVERING, "busy", retryable=True, retry_after_seconds=10
+                )
+
+        images = Rejected()
+        async with _client(images=images) as c:
+            path = (await _image(c)).headers["location"]
+            await asyncio.wait_for(attempted.wait(), 1)
+            await c.post(path + "/cancel")
+            assert (await _wait(c, path, "cancelled"))["retries"] == 0
+        async with _client(images=images, job_max_retries=0) as c:
+            path = (await _image(c)).headers["location"]
+            assert (await _wait(c, path, "failed"))["retries"] == 0
+        assert len(images.calls) == 2
+
+    asyncio.run(asyncio.wait_for(run(), 3))

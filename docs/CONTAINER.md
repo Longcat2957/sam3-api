@@ -59,7 +59,7 @@ docker build -t sam3-api:3.1 -t sam3-api:local .
 프로젝트 파일은 클라이언트가 관리하며 서버에 데이터셋을 마운트할 필요가 없다.
 
 ```bash
-docker run -d --name sam3-api --pull=never --gpus device=0 \
+docker run -d --name sam3-api --pull=never --restart unless-stopped --gpus device=0 \
   -p 127.0.0.1:8000:8000 -e SAM3_SERVICE_MODE=all \
   -e PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -116,45 +116,75 @@ docker run --rm --gpus 1 --network none --read-only \
 
 ## Probe와 재시작 정책
 
-Docker healthcheck와 Compose healthcheck는 `/health/live`만 사용한다. 이는
-process가 살아 있는지만 표현한다. 트래픽을 받을 수 있는지는 반드시
-`/health/ready`가 `200`인지로 판정한다. checkpoint hash 검증, CUDA probe,
-model load 또는 warm-up이 끝나지 않은 상태는 readiness가 열리면 안 된다.
+Docker와 Compose는 `/health/live`로 서버가 응답하는지 확인한다. 컨테이너가 시작하면
+백그라운드에서 가중치 해시 검증, CUDA 모델 로드, 워밍업을 진행한다. 추론 요청을 보내기 전에
+`/health/ready`가 `200`을 반환하는지 확인한다.
 
-복구 불가능한 CUDA error는 worker가 non-zero로 종료해야 한다. `restart:
-unless-stopped`와 Docker의 backoff가 새 process/CUDA context를 시작하고,
-새 process가 hash→load→warm-up을 통과한 뒤 readiness를 연다. 기존 image/video
-session은 의도적으로 복원하지 않으며 client가 다시 업로드해야 한다. shell
-wrapper로 in-process 재시작을 구현하지 않는다.
+- `starting`이면 로딩 중이다. 초기화가 실패해 `failed` 상태로 남으면
+  `docker logs sam3-api`와 `/health/ready`의 `reason`을 확인한다.
+  프로세스가 살아 있는 동안 Docker 재시작 정책은 작동하지 않는다.
+- 첫 CUDA 메모리 부족 시 세션과 캐시를 정리하고 GPU 동작을 검사한다. 복구 중에는
+  `/health/ready`가 `503`을 반환한다. 복구가 끝나면 필요한 세션을 다시 만든다.
+- 복구 검사 실패, 정상 연산 없이 두 번 연속 발생한 메모리 부족, 복구 불가능한 CUDA 오류는
+  워커 종료로 이어진다. 재시작 후 모델이 준비될 때까지 기다린다.
 
-현재 Docker healthcheck가 liveness로만 동작하는 것은 의도적이다. production
-FastAPI lifespan은 ASGI worker를 먼저 열고 local asset hash 검증→CUDA model
-build→warm-up을 관리되는 background task에서 수행한다. 그 성공 뒤에만
-`/health/ready`를 연다. 따라서 startup 중 `503`인 replica를 deployment의 ready
-replica로 취급하면 안 된다.
-
-Compose의 기본 runtime quota는 image batch `8`개/합산 `64 MiB`, video session당
-tracked object `16`개다. `SAM3_MAX_IMAGE_BATCH_ITEMS`,
-`SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`, `SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`으로
-target GPU와 worker RAM에 맞게 조정하며, 실제 선택값은 `/v1/runtime`에서
-확인한다.
+Compose 기본 한도는 이미지 배치 8개, 배치당 합산 64 MiB, 비디오 세션당 추적 객체 16개다.
+`SAM3_MAX_IMAGE_BATCH_ITEMS`, `SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`,
+`SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`으로 조정할 수 있다.
 
 ## 비동기 작업 한도
 
 [비동기 추론 작업](API_USAGE.md#비동기-추론-작업)은 같은 서버 프로세스의 메모리에 보관한다.
 외부 브로커나 데이터베이스는 사용하지 않는다. 한 번에 한 작업씩 제출 순서로 처리하고
-동기 요청과 같은 GPU 실행 제어를 적용한다. 작업을 여러 개 제출해도 모델 복사본이 늘어나지 않는다.
+GPU 한 대에서 연산을 한 번에 하나씩 실행한다. 동기 REST와 HTTP MCP 호출은 같은 순서로 대기한다.
+이미지 한 장이나 비디오 한 프레임이 끝나면 다음 호출을 선택한다. 양쪽이 계속 대기하는 경우
+동기 호출을 최대 세 번 처리한 뒤 비동기 작업에 한 번 차례를 준다. 이미 접수한 비동기 작업은
+동기 대기열이 가득 차도 별도로 기다린다.
 
 | 환경 변수 | 기본값 | 용도 |
 | --- | --- | --- |
 | `SAM3_MAX_JOBS` | `8` | 입력을 읽는 중인 작업, 대기, 실행, 보관 중인 종료 작업을 합한 최대 개수 |
 | `SAM3_JOB_TTL_SECONDS` | `900` | 성공·실패·취소 후 작업 상태와 결과를 유지할 시간 |
 | `SAM3_MAX_JOB_RESULT_BYTES` | `67108864` | 작업 하나에 보관할 JSON 또는 NDJSON의 최대 바이트 수 |
+| `SAM3_MAX_QUEUE_DEPTH` | `1` | GPU를 기다릴 수 있는 동기 호출 수. 실행 중인 호출은 제외 |
+| `SAM3_SYNC_WAIT_SECONDS` | `5` | 동기 호출 한 번의 GPU 대기 한도 |
+| `SAM3_ASYNC_WAIT_SECONDS` | `300` | 접수부터 첫 GPU 실행까지, 이후 매 GPU 실행 전 대기 한도 |
+| `SAM3_SYNC_TIMEOUT_SECONDS` | `300` | 동기 REST 요청의 처리 시간 한도 |
+| `SAM3_JOB_TIMEOUT_SECONDS` | `1800` | 비동기 작업이 `running` 상태가 된 후의 시간 한도 |
+| `SAM3_JOB_MAX_RETRIES` | `2` | 작업당 일시적인 GPU 사용 거절 재시도 횟수. `0`으로 끌 수 있음 |
+| `SAM3_GPU_WATCHDOG_SECONDS` | `120` | 단일 GPU 호출이 이 시간 안에 반환되지 않으면 워커 종료 |
 
-모두 양의 정수다. `SAM3_MAX_QUEUE_DEPTH`는 GPU 실행 대기열에 적용되는 별도 설정이다.
+시간 단위는 초다. 재시도 횟수를 제외한 값은 양의 정수다. 실제 설정은 `GET /v1/runtime`의 `limits`에서 확인한다.
+동기 대기열이 가득 차거나 대기 시간이 지나면 `429`를 받는다. 작업 슬롯이 가득 차도 동기 호출은 가능하다.
+
 대기 중에는 업로드 바이트를, 완료 후에는 응답 바이트를 보관하므로 호스트 RAM에 맞춰 값을 조정한다.
 예를 들어 기본 설정에서 8개 작업이 각각 결과 한도를 채우면 결과 데이터만 512 MiB를 차지한다.
 클라이언트는 다운로드 후 작업을 삭제하면 다음 작업에 바로 해당 슬롯을 사용할 수 있다.
+
+### 장애 대응과 모니터링
+
+처리 시간 제한과 취소는 실행 단위 사이에서 확인한다. 동기 이미지 요청의 연결이 끊기면 대기 중인
+연산과 배치의 남은 이미지를 중단한다. 이미 실행 중인 GPU 연산은 반환될 때까지 실행권을 유지한다.
+비동기로 접수한 작업은 클라이언트가 연결을 끊어도 계속 실행한다.
+
+GPU 호출 하나가 워치독 한도를 넘기면 로그를 남기고 워커가 코드 `70`으로 종료된다.
+Compose는 `restart: unless-stopped`로 재시작한다. `docker run`에서 자동 재시작하려면
+`--restart unless-stopped`를 사용하고 `--rm`은 빼야 한다. 워치독은 모델 로딩 전체나 HTTP 연결의
+지연 시간을 감시하지 않는다. 프로세스가 재시작되면 세션, 작업, 결과, 중복 방지 키가 사라진다.
+클라이언트는 완료된 결과를 로컬에 저장하고, 재시작 후 `/health/ready`가 `200`이 되면 누락된 작업을 새로 제출한다.
+서버에 작업을 저장하고 재시작 후 복구하는 기능은 [P2 TODO](../TODO.md)에 남겨 두었다.
+
+`/health/live`는 프로세스 생존 여부, `/health/ready`는 모델 준비 상태를 보여 준다. 대기열이 가득 차도
+정상 워커는 준비 상태를 유지한다. 처리량과 포화 상태는 `/metrics`에서 관찰한다.
+
+| 지표 | 의미 |
+| --- | --- |
+| `sam3_api_gpu_queue_depth` | 실행 중인 연산과 양쪽 대기 수의 합 |
+| `sam3_api_gpu_waiting{lane="sync"}`, `sam3_api_gpu_waiting{lane="async"}` | GPU 실행을 기다리는 호출 수 |
+| `sam3_api_gpu_running_seconds` | 현재 GPU 호출 경과 시간. 유휴 상태에서 0 |
+| `sam3_api_jobs{status="queued"}` 등 | 작업 상태별 보관 개수 |
+| `sam3_api_job_retries_total` | 워커 시작 후 재시도 횟수 |
+| `sam3_api_job_failures_total{code="queue_timeout"}` 등 | 오류 코드별 작업 실패 누계 |
 
 ## 개발용 검사
 

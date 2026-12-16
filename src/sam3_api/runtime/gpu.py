@@ -17,7 +17,7 @@ from typing import Protocol
 
 import torch
 
-from sam3_api.errors import ErrorCode, Sam3ApiError
+from sam3_api.errors import ErrorCode, TransientAdmissionError
 from sam3_api.runtime.state import RuntimeState
 
 
@@ -29,7 +29,7 @@ class GpuFaultKind(StrEnum):
     UNKNOWN = "unknown"
 
 
-class GpuAdmissionError(Sam3ApiError):
+class GpuAdmissionError(TransientAdmissionError):
     """Raised before inference when VRAM admission policy rejects a new job."""
 
     def __init__(self, snapshot: GpuMemorySnapshot, required_free_bytes: int) -> None:
@@ -164,7 +164,7 @@ class GpuRecoveryController:
     def admit(self, estimated_extra_bytes: int = 0) -> GpuMemorySnapshot:
         """Reject an input before dispatch when readiness/memory policy is closed."""
         if not self._runtime_state.accepts_new_requests:
-            raise Sam3ApiError(
+            raise TransientAdmissionError(
                 code=ErrorCode.GPU_RECOVERING,
                 message="GPU worker is not accepting new requests",
                 retryable=True,

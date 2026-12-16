@@ -9,6 +9,9 @@ from enum import StrEnum
 class ErrorCode(StrEnum):
     """Stable, transport-independent error identifiers."""
 
+    CANCELLED = "cancelled"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    QUEUE_TIMEOUT = "queue_timeout"
     INVALID_REQUEST = "invalid_request"
     CONFIGURATION_INVALID = "configuration_invalid"
     MODEL_UNAVAILABLE = "model_unavailable"
@@ -37,3 +40,7 @@ class Sam3ApiError(Exception):
     def __post_init__(self) -> None:
         """Initialize the base exception message for normal exception handling."""
         Exception.__init__(self, self.message)
+
+
+class TransientAdmissionError(Sam3ApiError):
+    """A temporary pre-inference rejection that can be retried without replaying work."""

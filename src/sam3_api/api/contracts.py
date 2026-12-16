@@ -40,6 +40,15 @@ class RuntimeLimitsResponse(OperationalResponse):
     """Configured admission and in-memory session limits for this worker."""
 
     max_queue_depth: int = Field(ge=1)
+    sync_wait_seconds: int = Field(ge=1)
+    async_wait_seconds: int = Field(ge=1)
+    sync_timeout_seconds: int = Field(ge=1)
+    job_timeout_seconds: int = Field(ge=1)
+    gpu_watchdog_seconds: int = Field(ge=1)
+    job_max_retries: int = Field(ge=0)
+    max_jobs: int = Field(ge=1)
+    job_ttl_seconds: int = Field(ge=1)
+    max_job_result_bytes: int = Field(ge=1)
     session_ttl_seconds: int = Field(ge=1)
     max_image_sessions: int = Field(ge=1)
     max_video_sessions: int = Field(ge=1)

@@ -172,10 +172,7 @@ class NativeRuntimeLifecycle:
         second detector merely to serve image requests in an ``all`` worker.
         """
         from sam3_api.application.image_api_adapter import ImageApiAdapter
-        from sam3_api.application.image_service import (
-            ImageApplicationService,
-            SerializedGpuExecutor,
-        )
+        from sam3_api.application.image_service import ImageApplicationService
         from sam3_api.application.video_service import (
             VideoApiAdapter,
             VideoApplicationService,
@@ -186,15 +183,13 @@ class NativeRuntimeLifecycle:
         from sam3_api.model.video_model import build_native_video_tracker_model
         from sam3_api.model.video_predictor import NativeVideoTrackerPredictor
         from sam3_api.runtime.gpu import GpuRecoveryController
+        from sam3_api.runtime.scheduler import SerializedGpuExecutor
 
         built_model = build_native_video_tracker_model(self._native_load_config())
         model = built_model.model
         model_device = model.device
         gpu_recovery = GpuRecoveryController(self.runtime_state, device=model_device)
-        executor = SerializedGpuExecutor(
-            self.config.max_queue_depth,
-            on_depth_changed=self.metrics.set_queue_depth,
-        )
+        executor = SerializedGpuExecutor(self.config, self.metrics)
         image_service: ImageApplicationService
         video_service: VideoApplicationService | None = None
 

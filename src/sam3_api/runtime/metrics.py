@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import math
 import threading
+import time
+from collections import Counter
 from dataclasses import dataclass
 from enum import StrEnum
 
 from sam3_api.constants import PACKAGE_VERSION, UPSTREAM_SAM3_REVISION
+from sam3_api.errors import ErrorCode
 from sam3_api.runtime.config import RuntimeConfig
 from sam3_api.runtime.state import RuntimeState
 
@@ -103,6 +106,11 @@ class MetricsRegistry:
             key: 0 for key in request_keys if key[1].is_error
         }
         self._queue_depth = 0
+        self._waiting = {"sync": 0, "async": 0}
+        self._gpu_started: float | None = None
+        self._jobs: Counter[str] = Counter()
+        self._job_failures: Counter[str] = Counter()
+        self._job_retries = 0
         self._active_sessions: dict[RequestDomain, int] = {
             domain: 0 for domain in RequestDomain
         }
@@ -139,6 +147,48 @@ class MetricsRegistry:
         _require_non_negative_int(depth, name="depth")
         with self._lock:
             self._queue_depth = depth
+
+    def set_gpu_load(self, sync: int, background: int, busy: bool) -> None:
+        """Record waiting lanes separately from the one operation on the GPU."""
+        with self._lock:
+            self._waiting = {"sync": sync, "async": background}
+            self._queue_depth = sync + background + int(busy)
+            if not busy:
+                self._gpu_started = None
+            elif self._gpu_started is None:
+                self._gpu_started = time.monotonic()
+
+    def set_jobs(self, counts: Counter[str], failure: str | None = None) -> None:
+        """Observe retained jobs and count terminal failures even after eviction."""
+        with self._lock:
+            self._jobs = counts
+            if failure is not None:
+                self._job_failures[failure] += 1
+
+    def record_job_retry(self) -> None:
+        """Count actual attempts after transient admission failures."""
+        with self._lock:
+            self._job_retries += 1
+
+    def _scheduler_metrics(self) -> list[str]:
+        elapsed = time.monotonic() - self._gpu_started if self._gpu_started is not None else 0
+        lines = [
+            "# TYPE sam3_api_gpu_running_seconds gauge\n",
+            f"sam3_api_gpu_running_seconds {elapsed:.6f}\n",
+            "# TYPE sam3_api_gpu_waiting gauge\n",
+            *(f'sam3_api_gpu_waiting{{lane="{k}"}} {v}\n' for k, v in self._waiting.items()),
+            "# TYPE sam3_api_job_retries_total counter\n",
+            f"sam3_api_job_retries_total {self._job_retries}\n",
+            "# TYPE sam3_api_jobs gauge\n",
+        ]
+        for state in ("queued", "running", "cancelling", "succeeded", "cancelled", "failed"):
+            lines.append(f'sam3_api_jobs{{status="{state}"}} {self._jobs[state]}\n')
+        lines.append("# TYPE sam3_api_job_failures_total counter\n")
+        for code in [e.value for e in ErrorCode] + ["internal_error", "result_too_large"]:
+            lines.append(
+                f'sam3_api_job_failures_total{{code="{code}"}} {self._job_failures[code]}\n'
+            )
+        return lines
 
     def set_active_sessions(self, domain: RequestDomain, count: int) -> None:
         """Set the active numeric image or video session count for one domain."""
@@ -177,7 +227,7 @@ class MetricsRegistry:
     def render_prometheus(self) -> bytes:
         """Render dynamic registry metrics in Prometheus's text exposition format."""
         with self._lock:
-            lines = [
+            lines = self._scheduler_metrics() + [
                 "# HELP sam3_api_requests_total Completed requests by bounded "
                 "domain and outcome.\n",
                 "# TYPE sam3_api_requests_total counter\n",

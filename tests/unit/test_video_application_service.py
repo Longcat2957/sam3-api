@@ -574,3 +574,60 @@ def test_adapter_returns_existing_video_api_contract_models_and_warmup_is_option
     assert warmed == [True]
     assert prompt.object.object_id == 1
     assert events[0].objects[0].mask.size == (3, 4)
+
+
+@pytest.mark.parametrize("delete_session", [False, True])
+def test_interrupted_background_video_never_publishes_partial_success(delete_session):
+    """Stop via the ordinary session API after the first encoded frame is retained."""
+    import asyncio
+
+    import httpx2
+
+    from sam3_api.main import create_app
+
+    async def run():
+        service, _, _ = _service()
+        sid = service.create_session(b"video", "input.mp4").session_id
+        service.add_prompt(sid, _new_object_prompt(0))
+        entered, release = threading.Event(), threading.Event()
+
+        class PausedAdapter(VideoApiAdapter):
+            def propagate(self, session_id, request):
+                events = super().propagate(session_id, request)
+
+                def paused():
+                    yield next(events)
+                    entered.set()
+                    assert release.wait(3)
+                    yield from events
+
+                return paused()
+
+        state = RuntimeState()
+        state.mark_ready()
+        app = create_app(runtime_state=state, video_service=PausedAdapter(service))
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                base_url="http://test", transport=httpx2.ASGITransport(app=app)
+            ) as client,
+        ):
+            session = f"/v1/videos/sessions/{sid}"
+            submission = await client.post(
+                f"/v1/async/videos/sessions/{sid}/propagations", json={"direction": "forward"}
+            )
+            job = submission.headers["location"]
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert (await client.get(job)).json()["completed"] == 1
+                target = session if delete_session else session + "/propagations"
+                assert (await client.delete(target)).status_code == 204
+            finally:
+                release.set()
+            async with asyncio.timeout(2):
+                while (await client.get(job)).json()["status"] == "running":
+                    await asyncio.sleep(0.005)
+            assert (await client.get(job)).json()["status"] == "cancelled"
+            assert (await client.get(job + "/result")).status_code == 409
+
+    asyncio.run(run())

@@ -92,3 +92,20 @@ def test_runtime_config_rejects_invalid_values(environment: dict[str, str], mess
     """Bad configuration fails before a model/CUDA import can occur."""
     with pytest.raises(ConfigurationError, match=message):
         RuntimeConfig.from_environ(environment)
+
+
+def test_scheduler_settings_allow_disabling_retries_and_validate_deadlines():
+    """Parse the same values supplied by Docker and expose configuration errors early."""
+    env = {
+        "SAM3_SYNC_WAIT_SECONDS": "2",
+        "SAM3_ASYNC_WAIT_SECONDS": "3",
+        "SAM3_SYNC_TIMEOUT_SECONDS": "4",
+        "SAM3_JOB_TIMEOUT_SECONDS": "5",
+        "SAM3_GPU_WATCHDOG_SECONDS": "6",
+        "SAM3_JOB_MAX_RETRIES": "0",
+    }
+    config = RuntimeConfig.from_environ(env)
+    for key, expected in env.items():
+        assert getattr(config, key.removeprefix("SAM3_").lower()) == int(expected)
+        with pytest.raises(ConfigurationError, match=key):
+            RuntimeConfig.from_environ({key: "-1"})

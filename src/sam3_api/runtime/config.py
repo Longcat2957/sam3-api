@@ -56,7 +56,13 @@ class RuntimeConfig:
         service_mode: Image, video, or explicitly measured combined profile.
         model_directory: Local asset directory; remote model download is unsupported.
         checkpoint_filename: Native checkpoint filename inside ``model_directory``.
-        max_queue_depth: Bounded number of GPU jobs awaiting execution.
+        max_queue_depth: Synchronous calls allowed to wait for the GPU.
+        sync_wait_seconds: Maximum GPU wait per synchronous operation.
+        async_wait_seconds: Maximum wait before the first and each later GPU turn.
+        sync_timeout_seconds: Cooperative time budget for a synchronous REST call.
+        job_timeout_seconds: Cooperative time budget for a running background job.
+        gpu_watchdog_seconds: Hard worker exit threshold for a single stalled GPU call.
+        job_max_retries: Total safe pre-execution retries per job, including zero.
         session_ttl_seconds: Maximum in-memory image/video session lifetime.
         max_image_sessions: Bounded number of cached image embeddings.
         max_video_sessions: Bounded number of decoded/tracker video sessions.
@@ -79,6 +85,12 @@ class RuntimeConfig:
     model_directory: Path = DEFAULT_MODEL_DIRECTORY
     checkpoint_filename: str = DEFAULT_CHECKPOINT_FILENAME
     max_queue_depth: int = 1
+    sync_wait_seconds: int = 5
+    async_wait_seconds: int = 300
+    sync_timeout_seconds: int = 300
+    job_timeout_seconds: int = 1800
+    gpu_watchdog_seconds: int = 120
+    job_max_retries: int = 2
     session_ttl_seconds: int = 900
     max_image_sessions: int = 32
     max_video_sessions: int = 4
@@ -150,9 +162,18 @@ class RuntimeConfig:
 
         def job_limit(name: str, default: int) -> int:
             variable = f"{ENVIRONMENT_PREFIX}{name}"
-            return _positive_int(source.get(variable, str(default)), variable=variable)
+            raw = source.get(variable, str(default))
+            if name == "JOB_MAX_RETRIES" and raw == "0":
+                return 0
+            return _positive_int(raw, variable=variable)
 
         return cls(
+            sync_wait_seconds=job_limit("SYNC_WAIT_SECONDS", 5),
+            async_wait_seconds=job_limit("ASYNC_WAIT_SECONDS", 300),
+            sync_timeout_seconds=job_limit("SYNC_TIMEOUT_SECONDS", 300),
+            job_timeout_seconds=job_limit("JOB_TIMEOUT_SECONDS", 1800),
+            gpu_watchdog_seconds=job_limit("GPU_WATCHDOG_SECONDS", 120),
+            job_max_retries=job_limit("JOB_MAX_RETRIES", 2),
             max_jobs=job_limit("MAX_JOBS", 8),
             job_ttl_seconds=job_limit("JOB_TTL_SECONDS", 900),
             max_job_result_bytes=job_limit("MAX_JOB_RESULT_BYTES", 64 * 1024 * 1024),

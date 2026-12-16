@@ -45,6 +45,7 @@ from sam3_api.runtime.metrics import (
     RequestDomain,
     RequestOutcome,
 )
+from sam3_api.runtime.scheduler import SerializedGpuExecutor, current_work
 from sam3_api.runtime.sessions import ManagedSession, SessionStore
 from sam3_api.serialization.rle import CocoCompressedRle, RleCodecError, encode_binary_mask
 
@@ -298,57 +299,6 @@ class VideoPropagationConflictError(Sam3ApiError):
         super().__init__(code=ErrorCode.SESSION_CONFLICT, message=message, retryable=True)
 
 
-class _SerializedVideoExecutor:
-    """Default bounded serialized executor for a standalone video worker."""
-
-    def __init__(
-        self,
-        max_queue_depth: int,
-        *,
-        on_depth_changed: Callable[[int], None] | None = None,
-    ) -> None:
-        """Reserve one running slot plus a bounded number of waiting operations."""
-        if max_queue_depth <= 0:
-            raise ValueError("max_queue_depth must be positive")
-        self._max_queue_depth = max_queue_depth
-        self._slots = threading.BoundedSemaphore(max_queue_depth + 1)
-        self._execution_lock = threading.Lock()
-        self._depth_lock = threading.Lock()
-        self._depth = 0
-        self._on_depth_changed = on_depth_changed
-
-    def run(self, operation: Callable[[], ResultValue]) -> ResultValue:
-        """Run one operation serially or reject it before model work begins."""
-        if not self._slots.acquire(blocking=False):
-            raise Sam3ApiError(
-                code=ErrorCode.REQUEST_REJECTED,
-                message=f"GPU request queue is full (waiting limit: {self._max_queue_depth})",
-                retryable=True,
-                retry_after_seconds=1,
-            )
-        self._change_depth(1)
-        try:
-            with self._execution_lock:
-                return operation()
-        finally:
-            self._change_depth(-1)
-            self._slots.release()
-
-    def _change_depth(self, delta: int) -> None:
-        """Publish bounded running-plus-waiting depth without affecting execution."""
-        with self._depth_lock:
-            self._depth += delta
-            depth = self._depth
-        callback = self._on_depth_changed
-        if callback is None:
-            return
-        try:
-            callback(depth)
-        except Exception:
-            # Metrics must never prevent inference cleanup or release a queue slot late.
-            return
-
-
 class VideoApplicationService:
     """Own bounded video sessions around an injected native tracker implementation.
 
@@ -384,13 +334,8 @@ class VideoApplicationService:
         self._fatal_exit = fatal_exit
         self._session_clock = session_clock
         self._utc_now = _utc_now if utc_now is None else utc_now
-        self._executor: GpuOperationExecutor = (
-            _SerializedVideoExecutor(
-                config.max_queue_depth,
-                on_depth_changed=(metrics.set_queue_depth if metrics is not None else None),
-            )
-            if executor is None
-            else executor
+        self._executor: GpuOperationExecutor = executor or SerializedGpuExecutor(
+            config, metrics, fatal_exit
         )
         self._sessions: SessionStore[_VideoSessionValue] = SessionStore(
             max_sessions=config.max_video_sessions,
@@ -678,6 +623,11 @@ class VideoApplicationService:
             # begin after this reservation and during a long-running stream.
             self._gpu_recovery.admit()
             state = _PropagationState()
+            # Use the reservation's own token so a late cancel can never stop a
+            # subsequent propagation on this session. Session deletion sets it too.
+            work = current_work.get()
+            if work is not None:
+                work.video_stop = state.cancelled
             value.active_propagation = state
         return (
             self._propagate_frames(

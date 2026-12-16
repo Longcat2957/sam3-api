@@ -190,6 +190,11 @@ Replace `JOB_ID` with the returned ID. Fetch the result when the status is `succ
 After saving it, free the slot with `DELETE /v1/jobs/{job_id}`. By default the server holds
 eight jobs including finished jobs. Results expire 15 minutes after completion or on restart.
 
+Send a unique `Idempotency-Key` header with the first submission. If the connection drops,
+retry with the same key and inputs to retrieve the original `job_id` while the job is retained.
+Synchronous requests can run between images in a batch.
+See [concurrency and recovery settings](docs/CONTAINER.md#비동기-작업-한도) for timeouts and retries.
+
 [Batch and video examples, polling, cancellation, and download](docs/API_USAGE.md#비동기-추론-작업)
 
 ## Stop and restart the server

@@ -44,6 +44,7 @@ from sam3_api.runtime.metrics import (
     RequestDomain,
     RequestOutcome,
 )
+from sam3_api.runtime.scheduler import SerializedGpuExecutor
 from sam3_api.runtime.sessions import ManagedSession, SessionNotFoundError, SessionStore
 from sam3_api.serialization.rle import (
     CocoCompressedRle,
@@ -198,70 +199,6 @@ class _ImageSessionValue:
         return self.cached_state.geometry.original_height
 
 
-class GpuQueueFullError(Sam3ApiError):
-    """Raised when a serialized one-GPU worker has no remaining queue slot."""
-
-    def __init__(self, max_queue_depth: int) -> None:
-        """Create a retryable capacity response without leaking active request data."""
-        super().__init__(
-            code=ErrorCode.REQUEST_REJECTED,
-            message=f"GPU request queue is full (waiting limit: {max_queue_depth})",
-            retryable=True,
-            retry_after_seconds=1,
-        )
-
-
-class SerializedGpuExecutor:
-    """Bound queue admission and run exactly one SAM 3 operation at a time.
-
-    SAM 3 has a large persistent model allocation and mutable CUDA allocator
-    state.  A single execution lock avoids concurrent peak-VRAM spikes; the
-    semaphore permits one running job plus ``max_queue_depth`` waiting jobs.
-    """
-
-    def __init__(
-        self,
-        max_queue_depth: int,
-        *,
-        on_depth_changed: Callable[[int], None] | None = None,
-    ) -> None:
-        """Allocate the bounded admission semaphore before any request runs."""
-        if max_queue_depth <= 0:
-            raise ValueError("max_queue_depth must be positive")
-        self._max_queue_depth = max_queue_depth
-        self._slots = threading.BoundedSemaphore(max_queue_depth + 1)
-        self._execution_lock = threading.Lock()
-        self._depth_lock = threading.Lock()
-        self._admitted_depth = 0
-        self._on_depth_changed = on_depth_changed
-
-    def run(self, operation: Callable[[], ResultValue]) -> ResultValue:
-        """Run an operation serially or reject it before allocating model inputs."""
-        if not self._slots.acquire(blocking=False):
-            raise GpuQueueFullError(self._max_queue_depth)
-        self._change_admitted_depth(1)
-        try:
-            with self._execution_lock:
-                return operation()
-        finally:
-            self._change_admitted_depth(-1)
-            self._slots.release()
-
-    def _change_admitted_depth(self, delta: int) -> None:
-        """Publish the bounded count of jobs that are running or waiting for the GPU."""
-        with self._depth_lock:
-            self._admitted_depth += delta
-            depth = self._admitted_depth
-        callback = self._on_depth_changed
-        if callback is None:
-            return
-        try:
-            callback(depth)
-        except Exception:
-            # Observation must never block CUDA cleanup or change request semantics.
-            return
-
-
 class GpuOperationExecutor(Protocol):
     """Run a callable under the worker's serialized GPU admission queue.
 
@@ -308,8 +245,7 @@ class ImageApplicationService:
         self._gpu_recovery = gpu_recovery
         self._metrics = metrics
         self._executor: GpuOperationExecutor = executor or SerializedGpuExecutor(
-            config.max_queue_depth,
-            on_depth_changed=(metrics.set_queue_depth if metrics is not None else None),
+            config, metrics, fatal_exit
         )
         self._sessions: SessionStore[_ImageSessionValue] = SessionStore(
             max_sessions=config.max_image_sessions,

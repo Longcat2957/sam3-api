@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Path, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Path,
+    Response,
+    UploadFile,
+)
 
 from sam3_api.api.contracts import ImageSegmentationsResponse, VideoPropagationRequest
 from sam3_api.api.images import ImageApiService, ImageInput, read_batch_inputs, read_image_input
@@ -22,12 +34,26 @@ from sam3_api.api.videos import (
 from sam3_api.errors import ErrorCode, Sam3ApiError
 from sam3_api.runtime.config import RuntimeConfig
 from sam3_api.runtime.jobs import Job, JobInfo, JobKind, JobQueue, Operation, ResultTooLarge
+from sam3_api.runtime.metrics import MetricsRegistry
+
+type IdempotencyKey = Annotated[
+    str | None, Header(alias="Idempotency-Key", pattern=r"^[!-~]{1,128}$")
+]
+
+
+def _digest(parts: list[bytes]) -> bytes:
+    """Hash image boundaries and canonical prompt JSON independently of multipart framing."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(len(part).to_bytes(8))
+        digest.update(part)
+    return digest.digest()
 
 
 async def _segment(job: Job, service: ImageApiService, inputs: list[ImageInput]) -> None:
     job.write(b'{"items":[')
     for payload, prompt in inputs:
-        result = await invoke(service.segment, payload, prompt)
+        result = await job.attempt(partial(invoke, service.segment, payload, prompt))
         if job.cancelling:
             return
         if job.info.completed:
@@ -44,11 +70,17 @@ async def _propagate(
     job: Job, service: VideoApiService, session_id: int, request: VideoPropagationRequest
 ) -> None:
     # Install cancellation only after this job owns the session's propagation.
-    events = cast(VideoPropagationEventStream, await invoke(service.propagate, session_id, request))
+    events = cast(
+        VideoPropagationEventStream,
+        await job.attempt(lambda: invoke(service.propagate, session_id, request)),
+    )
 
     async def stop() -> None:
-        with suppress(Sam3ApiError):
-            await invoke(service.cancel_propagation, session_id)
+        if job.work.video_stop is not None:
+            job.work.stop_video()
+        else:
+            with suppress(Sam3ApiError):
+                await invoke(service.cancel_propagation, session_id)
 
     job.interrupt = stop
     try:
@@ -57,6 +89,7 @@ async def _propagate(
         async for line in encode_ndjson(events):
             if job.cancelling:
                 break
+            job.work.check()
             job.write(line)
             job.info.completed += 1
     except ResultTooLarge:
@@ -74,9 +107,10 @@ def create_jobs_router(
     lifecycle: RuntimeLifecycle,
     image_service: ImageApiService | None,
     videos: VideoApiService | None,
+    metrics: MetricsRegistry,
 ) -> APIRouter:
     """Attach submissions only for enabled domains and share a single FIFO between them."""
-    queue = JobQueue(config)
+    queue = JobQueue(config, metrics)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -86,13 +120,35 @@ def create_jobs_router(
             await queue.close()
 
     router = APIRouter(prefix="/v1", tags=["jobs"], lifespan=lifespan)
+    submission_errors: dict[int | str, dict[str, Any]] = {
+        409: {"description": "Idempotency key reused with different input"},
+        410: {"description": "Job removed while replaying a submission"},
+        429: {"description": "All job slots are in use"},
+        503: {"description": "Worker is not ready"},
+    }
 
-    def accept(
-        response: Response, kind: JobKind, total: int | None, operation: Operation
+    async def accept(
+        response: Response,
+        kind: JobKind,
+        total: int | None,
+        operation: Operation,
+        key: str | None,
+        existing: Job | None,
+        parts: list[bytes],
     ) -> JobInfo:
-        if not lifecycle.runtime_state.accepts_new_requests:
-            raise Sam3ApiError(ErrorCode.MODEL_UNAVAILABLE, "Worker is not ready.", retryable=True)
-        info = queue.submit(kind, total, operation)
+        digest = await asyncio.to_thread(_digest, [kind.encode(), *parts]) if key else None
+        if existing is not None:
+            if digest != existing.digest:
+                raise HTTPException(409, "Idempotency-Key already used for different input")
+            if queue.get(existing.info.job_id) is None:
+                raise HTTPException(410, "Job expired or was deleted during replay")
+            info = existing.info.model_copy()
+        else:
+            if not lifecycle.runtime_state.accepts_new_requests:
+                raise Sam3ApiError(
+                    ErrorCode.MODEL_UNAVAILABLE, "Worker is not ready.", retryable=True
+                )
+            info = queue.submit(kind, total, operation, key, digest)
         response.headers["Location"] = f"/v1/jobs/{info.job_id}"
         response.headers["Retry-After"] = "1"
         return info
@@ -105,27 +161,37 @@ def create_jobs_router(
 
     if image_service is not None:
 
-        @router.post("/async/images/segmentations", status_code=202)
+        @router.post("/async/images/segmentations", status_code=202, responses=submission_errors)
         async def submit_image(
             response: Response,
             image: Annotated[UploadFile, File()],
             request_json: Annotated[str, Form()],
+            key: IdempotencyKey = None,
         ) -> JobInfo:
             """Queue one image using the synchronous segmentation form fields."""
-            with queue.reserve():
+            async with queue.reserve(key) as existing:
                 item = await read_image_input(image, request_json, image_service.max_upload_bytes)
-                return accept(
-                    response, "image", 1, lambda job: _segment(job, image_service, [item])
+                return await accept(
+                    response,
+                    "image",
+                    1,
+                    lambda job: _segment(job, image_service, [item]),
+                    key,
+                    existing,
+                    [item[0], item[1].model_dump_json().encode()] if key else [],
                 )
 
-        @router.post("/async/image-batches/segmentations", status_code=202)
+        @router.post(
+            "/async/image-batches/segmentations", status_code=202, responses=submission_errors
+        )
         async def submit_image_batch(
             response: Response,
             images: Annotated[list[UploadFile], File()],
             requests_json: Annotated[str, Form()],
+            key: IdempotencyKey = None,
         ) -> JobInfo:
             """Queue an ordered batch after validating all prompts and upload limits."""
-            with queue.reserve():
+            async with queue.reserve(key) as existing:
                 inputs = await read_batch_inputs(
                     images,
                     requests_json,
@@ -133,28 +199,41 @@ def create_jobs_router(
                     config.max_image_batch_items,
                     config.max_image_batch_upload_bytes,
                 )
-                return accept(
+                return await accept(
                     response,
                     "image_batch",
                     len(inputs),
                     lambda job: _segment(job, image_service, inputs),
+                    key,
+                    existing,
+                    [p for img, prompt in inputs for p in (img, prompt.model_dump_json().encode())]
+                    if key
+                    else [],
                 )
 
     if videos is not None:
 
-        @router.post("/async/videos/sessions/{session_id}/propagations", status_code=202)
+        @router.post(
+            "/async/videos/sessions/{session_id}/propagations",
+            status_code=202,
+            responses=submission_errors,
+        )
         async def submit_video_propagation(
             response: Response,
             session_id: Annotated[int, Path(ge=1, le=MAX_SESSION_ID)],
             request: VideoPropagationRequest,
+            key: IdempotencyKey = None,
         ) -> JobInfo:
             """Queue propagation for an existing prompted session. Keep it alive until done."""
-            with queue.reserve():
-                return accept(
+            async with queue.reserve(key) as existing:
+                return await accept(
                     response,
                     "video_propagation",
                     None,
                     lambda job: _propagate(job, videos, session_id, request),
+                    key,
+                    existing,
+                    [str(session_id).encode(), request.model_dump_json().encode()],
                 )
 
     @router.get("/jobs/{job_id}")

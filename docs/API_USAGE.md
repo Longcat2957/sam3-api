@@ -59,11 +59,26 @@ OpenAPI는 응답한다.
 | `/v1/async/image-batches/segmentations` | `image`, `all` | 반복 `images`와 `requests_json` | 입력 순서대로 JSON `items` |
 | `/v1/async/videos/sessions/{session_id}/propagations` | `video`, `all` | 추적 방향, 선택적 시작 프레임과 객체 ID | 프레임별 NDJSON |
 
+### 중복 제출 방지
+
+세 가지 비동기 제출 경로에 선택적으로 `Idempotency-Key` 헤더를 보낼 수 있다.
+새 작업마다 고유한 키를 만들고, **응답을 잃어버린 경우에만 같은 요청과 같은 키로 재전송**한다.
+키는 공백 없는 인쇄 가능 ASCII 1~128자다. 키가 없으면 매번 새 작업을 제출한다.
+
+- 같은 키와 입력이면 기존 상태와 `job_id`를 `202`로 받는다. 동시에 제출하거나 작업 슬롯이 모두 찼을 때도 같다.
+- 같은 키로 경로, 파일 내용, 이미지 순서, 프롬프트, 비디오 세션 ID 또는 추적 옵션을 바꾸면 `409`가 반환된다.
+  이미지 파일 이름과 JSON 공백은 비교하지 않는다.
+- 키는 워커 하나에서 작업을 보관하는 동안 유효하다. 실패·취소된 작업을 새로 실행할 때는 새 키를 쓴다.
+  작업 삭제·만료·프로세스 재시작 후에는 같은 키로 새 작업을 만들 수 있다. 재전송 도중 원래 작업이
+  사라지면 `410`이 반환된다.
+
 ### 이미지 배치 제출
 
 ```bash
 BASE_URL=http://127.0.0.1:8000
+KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
 curl -i "$BASE_URL/v1/async/image-batches/segmentations" \
+  -H "Idempotency-Key: $KEY" \
   -F 'images=@images/01.jpg;type=image/jpeg' \
   -F 'images=@images/02.jpg;type=image/jpeg' \
   -F 'requests_json=[{"text":"person"},{"text":"car"}]'
@@ -77,6 +92,7 @@ curl -i "$BASE_URL/v1/async/image-batches/segmentations" \
   "kind": "image_batch",
   "status": "queued",
   "completed": 0,
+  "retries": 0,
   "total": 2,
   "error": null,
   "expires_at": null
@@ -93,7 +109,11 @@ JOB_URL="$BASE_URL/v1/jobs/JOB_ID"
 curl -fsS "$JOB_URL"
 ```
 
-- `queued`는 대기 중, `running`은 실행 중, `cancelling`은 취소 처리 중이다. `Retry-After` 초 뒤에 다시 조회한다.
+- `queued`는 앞선 비동기 작업을 기다린다. `running`에는 GPU 실행 순서 대기와 재시도도 포함한다.
+  `cancelling`은 취소 처리 중이다. `Retry-After` 초 뒤에 다시 조회한다.
+- `retries`는 작업 전체에서 사용한 자동 재시도 횟수다. 이미지 한 장을 실행하기 전이나 비디오 추적을
+  시작하기 전에 일시적으로 GPU 사용이 거절되면 기본 2회까지 재시도한다. 이미 처리한 이미지와
+  진행 중이던 비디오 추적, 실제 CUDA 메모리 부족으로 실패한 연산은 자동으로 반복하지 않는다.
 - `succeeded`이면 `/result`에서 결과를 여러 번 받을 수 있다. `failed`이면 `error.code`, `error.message`, `error.retryable`을 확인한다.
 - `cancelled` 또는 `failed` 상태의 부분 결과는 제공하지 않는다. 배치 중 한 장이 실패하면 해당 배치가 실패한다.
 - `GET /result`는 처리 중이면 상태와 `202`, 성공하면 결과와 `200`, 실패 또는 취소 시 `409`를 반환한다.
@@ -171,7 +191,9 @@ curl -fsS -X POST "$JOB_URL/cancel"
 ```
 
 대기 작업은 즉시 취소한다. 진행 중인 이미지의 GPU 연산은 마친 후 결과를 버리고 다음 이미지는 처리하지 않는다.
-비디오는 실행 중인 추적기에 중단을 요청한다. 이미 종료한 작업은 취소해도 상태가 바뀌지 않는다.
+비디오는 실행 중인 추적기에 중단을 요청한다. 추적 도중 세션의 `/propagations` 또는 세션 자체를
+삭제해도 해당 추적 작업은 `cancelled`로 종료된다. 이때 `/result`는 `409`를 반환한다.
+대기 중인 추적 작업은 아직 세션을 점유하지 않으므로 작업 ID로 취소한다. 이미 종료한 작업은 취소해도 상태가 바뀌지 않는다.
 `DELETE`는 종료한 작업만 삭제하며 실행 중에 요청하면 `409`가 반환된다. 작업을 삭제해도 비디오 세션은 유지된다.
 
 ### 보관과 용량
@@ -404,8 +426,13 @@ Pydantic request validation과 multipart parsing 오류는 FastAPI 기본
 | multipart 파일·batch count·batch aggregate 한도 초과 | `413` | 파일/배치 크기를 줄여 새 요청 |
 | session 없음·만료·재시작 후 ID | `404` | 입력을 다시 올려 새 session 생성 |
 | 같은 video session의 활성 propagation과 충돌하는 변경 | `409` | stream 종료/취소 후 재시도 |
-| bounded GPU queue 거절 | `429` | backoff 후 새 요청 |
+| 동기 대기열 포화 또는 대기 시간 초과 | `429` | `Retry-After`를 기다린 뒤 다시 요청 |
+| 동기 실행 시간 초과 | `504` | 배치를 줄이거나 비동기로 전환. 세션 변경은 먼저 상태 확인 |
 | 모델 startup 중 또는 GPU 복구 중 | `503` | `/health/ready`가 `200`이 된 뒤 재시도 |
+
+위 표는 HTTP 응답이 시작되기 전에 발생한 오류에 해당한다. 비동기 요청이 `202`로 접수된 뒤의
+오류는 작업 조회 응답의 `error.code`에서 확인한다. `queue_timeout`은 대기 시간 초과,
+`execution_timeout`은 실행 시간 초과다. 이미 시작한 NDJSON 스트림이 끊기면 전체 결과로 저장하지 않는다.
 
 `retryable: true`인 `503`에는 `Retry-After` header가 포함될 수 있다.
 복구 불가능한 CUDA context는 process를 non-zero로 종료하도록 분류하며,
