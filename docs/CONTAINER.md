@@ -1,8 +1,8 @@
 # SAM 3.1 컨테이너 실행
 
 `sam3-api:3.1`에 가중치와 GPU API가 포함되어 있다. 같은 FastAPI worker가
-`/mcp`에서 Streamable HTTP와 사용 지침을 제공한다. 이미지가 있다면
-[데이터셋 연결과 MCP 설정](AGENT_LABELING.md)부터 진행한다.
+`/mcp`에서 Streamable HTTP와 사용 지침을 제공한다. 이미 빌드한 이미지로
+라벨링을 시작하려면 [데이터셋 연결과 MCP 설정](../README.md#docker-실행하기)을 따른다.
 
 ## 모델 자산
 
@@ -87,7 +87,14 @@ curl -i http://127.0.0.1:8000/health/ready
 `SAM3_UID`와 `SAM3_GID`는 기본값이 각각 10001이다. 호스트 사용자로 실행하면
 결과물을 해당 사용자가 직접 읽고 수정할 수 있다. Compose의 기본 포트는
 `127.0.0.1:8000`에만 공개된다. `image` 또는 `all` 모드로 실행한 뒤
-[라벨링 가이드](AGENT_LABELING.md)에 따라 MCP URL을 한 번 등록한다.
+[Codex 연결 방법](../README.md#codex로-라벨링하기)에 따라 MCP URL을 한 번 등록한다.
+
+Compose로 실행한 경우 [터미널 예제](../README.md#터미널에서-직접-라벨링하기)의
+`docker exec sam3-api`를 `docker compose exec -T sam3-api`로 바꿔 저장소 루트에서 실행한다.
+
+```bash
+docker compose exec -T sam3-api sam3-label status '{"folder":"."}'
+```
 
 [`compose.yaml`](../compose.yaml)은 GPU 한 장을 단일 Uvicorn worker에 주고,
 read-only root filesystem과 `/tmp/sam3-api` 8 GiB tmpfs를 쓴다. 이 scratch는
@@ -139,3 +146,22 @@ tracked object `16`개다. `SAM3_MAX_IMAGE_BATCH_ITEMS`,
 `SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`, `SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`으로
 target GPU와 worker RAM에 맞게 조정하며, 실제 선택값은 `/v1/runtime`에서
 확인한다.
+
+## 개발용 검사
+
+저장소 루트에서 테스트와 정적 검사를 실행한다.
+
+```bash
+uv run pytest
+uv run ruff check .
+uv run mypy src
+```
+
+가중치와 GPU가 준비되면 이미지·비디오 추론을 검사한다. MP4 테스트에는 FFmpeg도 필요하다.
+
+```bash
+SAM3_RUN_GPU_PARITY=1 uv run pytest tests/gpu
+```
+
+빌드한 이미지에서 MCP 도구 6개와 내보내기까지 확인하려면
+[라벨링 통합 테스트](AGENT_LABELING.md#개발용-검증)를 실행한다.

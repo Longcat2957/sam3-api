@@ -1,45 +1,36 @@
 # SAM 3.1 이미지 라벨링
 
-## 1. 데이터셋 폴더에서 Docker 실행
+처음이라면 [Docker 실행과 샘플 5장 검수](../README.md#docker-실행하기)부터 진행한다.
+이 문서에서는 MCP 클라이언트 연결을 확인하고, 검수 중 발견한 오류를 보정한 뒤
+전체 데이터셋을 COCO 또는 YOLO로 내보내는 방법을 다룬다.
 
-`sam3-api:3.1`에는 가중치, REST API, Streamable HTTP MCP와 라벨링 도구가 들어 있다.
-[직접 빌드하는 경우](../README.md#직접-빌드하는-경우)에만 모델 파일이 필요하다.
-NVIDIA GPU를 사용할 수 있는 Docker 환경에서 라벨링할 폴더로 이동한다.
-다음은 Linux 또는 WSL 셸 예시다. GPU 번호는 환경에 맞게 바꾼다.
+## 데이터셋과 경로 확인
+
+첫 명령으로 모델과 마운트 상태를 확인한다. `workspace_available`이 `true`이면
+두 번째 명령으로 이미지 수와 경로를 확인한다.
 
 ```bash
-cd /path/to/dataset
-docker run -d --name sam3-api --gpus device=0 \
-  --user "$(id -u):$(id -g)" -p 127.0.0.1:8000:8000 \
-  --mount "type=bind,src=$PWD,dst=/data" sam3-api:3.1
-curl -i http://127.0.0.1:8000/health/ready
+docker exec sam3-api sam3-label status
+docker exec sam3-api sam3-label status '{"folder":"."}'
 ```
 
-`--user`는 결과를 생성할 호스트 UID와 GID를 지정한다. `/data` 아래에 읽을 이미지와
-쓰기 가능한 `sam3-output/` 위치가 필요하다. **연결된 모든 클라이언트가 같은
-데이터셋을 사용한다.** Codex에서 다른 프로젝트로 옮겨도 기준 폴더는 바뀌지 않는다.
-여러 데이터셋은 하나의 상위 폴더에 두고 `folder`로 선택할 수 있다. 작업 폴더 밖 경로,
-숨김 경로, 심볼릭 링크, 출력 폴더는 입력에서 제외한다.
+| 확인할 값 | 의미와 조치 |
+| --- | --- |
+| `ready` | `false`이면 `curl -i http://127.0.0.1:8000/health/ready`가 200이 될 때까지 기다린다. 계속 실패하면 `docker logs --tail 50 sam3-api`로 확인한다. |
+| `workspace_available` | `false`이면 실행 명령의 `--mount`가 호스트의 데이터셋을 `/data`에 연결하는지 확인한다. |
+| `can_write` | `false`이면 컨테이너 실행 사용자가 데이터셋 폴더에 `sam3-output/`을 만들고 그 안에 쓸 수 있는지 확인한다. |
+| `images`, `sample` | 전체 이미지 수와 최대 5개의 경로 예시를 표시한다. 파일을 찾지 못하면 아래 경로 규칙을 확인한다. |
 
+`folder`는 `/data` 기준 상대 경로다. `.`은 데이터셋 전체, `images`는 그 아래의
+`images/` 폴더를 뜻한다. 여러 데이터셋을 묶어서 마운트했다면 `folder`로 대상 폴더를 고른다.
+절대 경로, 상위 경로(`..`), 숨김 경로, 심볼릭 링크, 출력 폴더는 입력으로 쓸 수 없다.
+단일 프레임의 JPG, JPEG, PNG, BMP, TIF, TIFF, WebP 파일을 지원한다.
+
+## MCP 클라이언트 연결
+
+[Codex에 등록](../README.md#codex로-라벨링하기)한 뒤 새 세션에서 `/mcp`로 도구 목록을 확인한다.
 `image`(기본)와 `all`에서 `/mcp`가 열리고 `video`에서는 열리지 않는다.
-REST와 MCP가 같은 이미지 추론 객체와 GPU 대기열을 쓴다. 서버 초기화가 진행 중이어도
-연결과 도구 조회가 가능하다. 추론은 `/health/ready`가 200이 된 뒤에 요청한다.
-서비스에 인증이 없으므로 포트는 로컬에서만 공개한다.
-
-## 2. MCP 주소를 한 번 등록
-
-Codex를 사용하는 PC에서 한 번 실행한다. Codex가 사용자 설정을 관리한다.
-
-```bash
-codex mcp add sam3 --url http://127.0.0.1:8000/mcp
-codex mcp get sam3
-```
-
-이 서비스에는 별도 로그인 절차가 없다. Codex가 로그인 가능성을 안내해도 먼저
-새 세션에서 `/mcp`로 도구 목록을 확인한다. 예를 들어 다음과 같이 요청한다.
-
-> SAM3로 images 폴더에서 person과 car를 5장만 라벨링해 줘.
-> 첫 결과의 마스크를 보여 주고, 빈 이미지와 오류를 구분해서 알려 줘.
+REST와 MCP가 같은 이미지 추론 객체와 GPU 대기열을 쓴다. 모델이 준비되기 전에도 도구 조회는 가능하다.
 
 [Codex MCP 문서](https://developers.openai.com/codex/mcp/)에서 설명하는
 `instructions`를 통해 서버가 연결 시 작업 순서를 전달한다. 도구 목록에는 각 도구의
@@ -54,7 +45,7 @@ codex mcp get sam3
 > full class names and result IDs exactly. Use sam3_batch with limit 5 for a sample.
 > Use sam3_refine for a box or clicks. Review before exporting.
 
-## 3. 연결 테스트
+### HTTP 연결 테스트
 
 다음 요청은 MCP 초기화 응답을 확인한다. 브라우저에서 주소를 여는 GET 요청과 다르다.
 
@@ -65,9 +56,17 @@ curl -fsS http://127.0.0.1:8000/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}'
 ```
 
-함수 호출 전용 모델을 쓰는 호스트는 MCP의 `tools/list`에서 각 도구의 `name`, `description`,
-`inputSchema`를 함수 이름, 설명, 매개변수로 매핑한 뒤 선택된 도구를 `tools/call`로
-호출한다. 이 서버는 HTTP 요청 사이에 세션 ID를 유지할 필요가 없다.
+### 함수 호출을 지원하는 모델 연결
+
+다음 명령은 도구 6개의 이름, 설명, 입력 스키마를 함수 목록으로 출력한다.
+
+```bash
+docker exec sam3-api sam3-label tools
+```
+
+호스트 프로그램은 이 목록을 모델에 제공할 수 있다. MCP로 직접 조회할 때는 `tools/list` 응답에서
+각 도구의 `name`, `description`, `inputSchema`를 함수 이름, 설명, 매개변수로 매핑한다.
+모델이 선택한 도구는 `tools/call`로 호출한다. 이 서버는 HTTP 요청 사이에 세션 ID를 유지할 필요가 없다.
 아래 셸 함수로도 MCP 요청을 재현할 수 있다.
 
 ```bash
@@ -81,8 +80,6 @@ sam3_call() {
 sam3_call status '{"folder":"."}'
 ```
 
-상태 응답에서 `workspace_available`이 거짓이면 데이터셋 마운트를 확인한다.
-`can_write`가 거짓이면 컨테이너 실행 사용자와 출력 폴더의 소유권을 확인한다.
 위 셸 함수는 고정된 도구 이름과 JSON을 사용한다. 모델이 만든 명령을 셸에서 실행하지 않는다.
 JSON 응답은 `result.isError`를 확인한 뒤 `result.structuredContent`를 사용한다.
 미리보기 응답의 `result.content`에는 JPEG가 포함된다. 텍스트 전용 호스트에서는
@@ -99,12 +96,17 @@ JSON 응답은 `result.isError`를 확인한 뒤 `result.structuredContent`를 �
 | `sam3_batch` | `folder`, `labels` | `batch-` ID, 클래스별 개수, 빈 이미지·실패·재사용 수, 결과 예시 최대 3개 |
 | `sam3_export` | `result`에 `im-` 또는 `batch-` ID | 새 출력 폴더, 이미지·객체 수, 실패로 제외된 이미지 수 |
 
-아래 `IM_ID`, `BATCH_ID`, `EDIT_ID`는 앞선 응답의 실제 `result` 값으로 바꾼다.
+아래 예제는 [컨테이너 CLI](../README.md#터미널에서-직접-라벨링하기)를 사용한다.
+HTTP로 직접 호출하려면 `docker exec sam3-api sam3-label` 대신 앞에서 정의한
+`sam3_call` 셸 함수를 쓴다. HTTP 응답에서 아래 ID는 `result.structuredContent` 안에 있다.
+
+`IM_ID`는 한 장을 처리한 응답의 `result` 또는 배치 응답의 `sample[0].result`다.
+`BATCH_ID`는 배치 응답의 최상위 `result`, `EDIT_ID`는 보정 후 반환된 새 `result`다.
 
 ```bash
-sam3_call segment '{"image":"images/01.jpg","labels":["person","car"]}'
-sam3_call visualize '{"result":"IM_ID"}'
-sam3_call batch '{"folder":"images","labels":["person","car"],"limit":5}'
+docker exec sam3-api sam3-label segment '{"image":"images/01.jpg","labels":["person","car"]}'
+docker exec sam3-api sam3-label visualize '{"result":"IM_ID"}'
+docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":5}'
 ```
 
 - `labels`의 구체적인 명사구를 그대로 클래스 이름으로 사용한다. 여러 클래스는 한 이미지
@@ -120,11 +122,12 @@ sam3_call batch '{"folder":"images","labels":["person","car"],"limit":5}'
 ### 한 객체 보정
 
 원본 픽셀 좌표를 쓴다. 박스는 `[x1,y1,x2,y2]`이고 점은 `[x,y,1]`이 포함,
-`[x,y,0]`이 제외다. 다음은 첫 객체가 `person`인 경우다.
+`[x,y,0]`이 제외다. 다음은 첫 객체가 `person`인 경우다. `IM_ID`와 점 좌표를
+실제 이미지에 맞게 바꾼다. 보정이 끝나면 새 `result` 값을 `EDIT_ID`에 넣어 미리 본다.
 
 ```bash
-sam3_call refine '{"image":"images/01.jpg","label":"person","previous":"IM_ID","object_id":1,"points":[[120,180,1],[190,210,0]]}'
-sam3_call visualize '{"result":"EDIT_ID"}'
+docker exec sam3-api sam3-label refine '{"image":"images/01.jpg","label":"person","previous":"IM_ID","object_id":1,"points":[[120,180,1],[190,210,0]]}'
+docker exec sam3-api sam3-label visualize '{"result":"EDIT_ID"}'
 ```
 
 `previous`를 지정하면 기존 마스크를 사용해 1부터 시작하는 해당 객체만 교체하고 나머지를
@@ -138,10 +141,14 @@ sam3_call visualize '{"result":"EDIT_ID"}'
 타일 크기, 체크포인트 파일명과 서버 코드 리비전이 같으면 기존 추론 결과를 재사용한다.
 서비스 장애로 중단되어도 같은 명령으로 이어갈 수 있다.
 
+첫 명령이 반환한 `result`를 `BATCH_ID`에 넣고 원하는 형식의 내보내기 명령을 실행한다.
+아래 COCO 예제는 보정한 이미지 한 장을 반영한다. 보정이 없으면 `edits`를 생략한다.
+
 ```bash
-sam3_call batch '{"folder":"images","labels":["person","car"],"limit":0}'
-sam3_call export '{"result":"BATCH_ID","format":"coco","edits":["EDIT_ID"]}'
-sam3_call export '{"result":"BATCH_ID","format":"yolo_detection"}'
+docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":0}'
+docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"coco","edits":["EDIT_ID"]}'
+docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"yolo_detection"}'
+docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"yolo_segmentation"}'
 ```
 
 `edits`는 해당 내보내기에만 적용된다. 같은 클래스 목록으로 보정한 이미지별 최종 ID를
