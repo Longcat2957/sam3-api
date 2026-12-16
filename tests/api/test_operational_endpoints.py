@@ -302,6 +302,10 @@ def test_factory_mounts_video_resources_only_when_a_video_service_is_injected() 
         "/v1/videos/sessions/{session_id}/propagations",
         "/v1/videos/sessions/{session_id}/objects/{object_id}",
         "/v1/videos/sessions/{session_id}/reset",
+        "/v1/async/videos/sessions/{session_id}/propagations",
+        "/v1/jobs/{job_id}",
+        "/v1/jobs/{job_id}/result",
+        "/v1/jobs/{job_id}/cancel",
     }
 
 
@@ -357,8 +361,22 @@ def test_production_factory_mounts_only_the_selected_domain_routes(
 
     application = create_production_app()
 
-    actual_paths = set(application.openapi()["paths"])
+    paths = application.openapi()["paths"]
+    actual_paths = set(paths)
     assert expected_paths <= actual_paths
+    for path in (
+        "/v1/images/segmentations",
+        "/v1/image-batches/segmentations",
+        "/v1/videos/sessions/{session_id}/propagations",
+    ):
+        submission = path.replace("/v1/", "/v1/async/")
+        assert path.replace("/v1/", "/v1/jobs/") not in actual_paths
+        assert (submission in actual_paths) == (path in expected_paths)
+        if submission in actual_paths:
+            assert "202" in paths[submission]["post"]["responses"]
+    result = paths["/v1/jobs/{job_id}/result"]["get"]["responses"]["200"]["content"]
+    assert ("application/json" in result) == (service_mode is not ServiceMode.VIDEO)
+    assert ("application/x-ndjson" in result) == (service_mode is not ServiceMode.IMAGE)
     assert {
         "/health/live",
         "/health/ready",

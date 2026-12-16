@@ -180,8 +180,7 @@ def _validate_dockerfile(dockerfile_path: Path) -> None:
         "uv sync --locked --no-dev --no-editable",
         'uv python install "${PYTHON_VERSION}"',
         "uv pip check --python /app/.venv/bin/python",
-        "SAM3_WORKSPACE=/data",
-        "sam3_api.labeling.server",
+        "sam3_api.labeling.cli",
         "ffmpeg",
         "SAM3_MODEL_DIRECTORY=/app/models",
         "USER sam3:sam3",
@@ -190,6 +189,8 @@ def _validate_dockerfile(dockerfile_path: Path) -> None:
         "--from=asset-verifier",
     )
     _require_fragments(dockerfile, required_fragments, label="Dockerfile")
+    if "SAM3_WORKSPACE" in dockerfile:
+        raise ContainerContractError("Inference must not depend on a dataset workspace")
     if "model.safetensors" in dockerfile:
         raise ContainerContractError("Dockerfile must not copy or reference model.safetensors")
 
@@ -227,7 +228,6 @@ def _validate_compose(compose_path: Path) -> None:
     compose = compose_path.read_text(encoding="utf-8")
     required_fragments = (
         "127.0.0.1:8000:8000",
-        "target: /data",
         "gpus:",
         "driver: nvidia",
         "count: 1",
@@ -241,6 +241,8 @@ def _validate_compose(compose_path: Path) -> None:
         "/health/live",
     )
     _require_fragments(compose, required_fragments, label="compose.yaml")
+    if "SAM3_DATA_DIR" in compose or "target: /data" in compose:
+        raise ContainerContractError("Compose must start without a dataset mount")
 
 
 def _require_fragments(document: str, fragments: Sequence[str], *, label: str) -> None:

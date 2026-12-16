@@ -8,10 +8,8 @@ those steps inside FastAPI lifespan startup.
 
 from __future__ import annotations
 
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
@@ -19,6 +17,7 @@ from starlette.routing import Route
 from starlette.types import Lifespan
 
 from sam3_api.api.images import ImageApiService, create_images_router
+from sam3_api.api.jobs import create_jobs_router
 from sam3_api.api.lifecycle import InMemoryRuntimeLifecycle, RuntimeLifecycle
 from sam3_api.api.operational import create_operational_router
 from sam3_api.api.videos import VideoApiService, create_videos_router
@@ -118,6 +117,10 @@ def create_app(
         )
     if video_service is not None:
         application.include_router(create_videos_router(video_service))
+    if image_service is not None or video_service is not None:
+        application.include_router(
+            create_jobs_router(effective_config, effective_lifecycle, image_service, video_service)
+        )
     _install_error_handlers(application)
     return application
 
@@ -142,14 +145,15 @@ def create_production_app() -> FastAPI:
             lifespan=native_lifespan,
         )
 
-    from sam3_api.labeling.backend import ImageBackend
-    from sam3_api.labeling.labeler import Labeler
-    from sam3_api.labeling.server import make_server
+    from sam3_api.api.mcp import make_inference_server
 
-    workspace = Path(os.environ.get("SAM3_WORKSPACE", "/data"))
-    server = make_server(Labeler(workspace, ImageBackend(image_service, lifecycle)))
+    server = make_inference_server(image_service, lifecycle)
     mcp_http = server.streamable_http_app(
-        streamable_http_path="/mcp", stateless_http=True, json_response=True
+        streamable_http_path="/mcp",
+        stateless_http=True,
+        json_response=True,
+        # Allow the configured binary limit after base64 expansion plus JSON metadata.
+        max_request_body_size=4 * ((config.max_upload_bytes + 2) // 3) + 65536,
     )
 
     @asynccontextmanager

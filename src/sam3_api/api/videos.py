@@ -9,8 +9,7 @@ state, cancellation, and frame production.
 from __future__ import annotations
 
 import asyncio
-import inspect
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterable, Iterator
 from typing import Annotated, Protocol, cast
 
 from fastapi import APIRouter, File, HTTPException, Path, UploadFile, status
@@ -23,6 +22,7 @@ from sam3_api.api.contracts import (
     VideoPropagationRequest,
     VideoSessionResponse,
 )
+from sam3_api.api.invoke import invoke
 
 MAX_SESSION_ID = 2**63 - 1
 """Largest positive signed-64-bit value accepted in public video session paths."""
@@ -116,7 +116,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> VideoSessionResponse:
         """Stream-read an upload then delegate decode/session creation to the service."""
-        return await _invoke(
+        return await invoke(
             service.create_session,
             await _read_upload(video, service.max_upload_bytes),
             video.filename,
@@ -139,7 +139,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> VideoSessionResponse:
         """Return session metadata through the injected model-free service."""
-        return await _invoke(service.get_session, session_id)
+        return await invoke(service.get_session, session_id)
 
     @router.post(
         "/v1/videos/sessions/{session_id}/prompts",
@@ -159,7 +159,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         request: VideoPromptRequest,
     ) -> VideoPromptResponse:
         """Apply a JSON frame prompt without accepting paths or arbitrary URLs."""
-        return await _invoke(service.add_prompt, session_id, request)
+        return await invoke(service.add_prompt, session_id, request)
 
     @router.post(
         "/v1/videos/sessions/{session_id}/propagations",
@@ -197,9 +197,9 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         """Return a backpressure-friendly NDJSON stream without buffering all frames."""
         events = cast(
             VideoPropagationEventStream,
-            await _invoke(service.propagate, session_id, request),
+            await invoke(service.propagate, session_id, request),
         )
-        return StreamingResponse(_encode_ndjson(events), media_type="application/x-ndjson")
+        return StreamingResponse(encode_ndjson(events), media_type="application/x-ndjson")
 
     @router.delete(
         "/v1/videos/sessions/{session_id}/propagations",
@@ -219,7 +219,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> Response:
         """Delegate idempotent propagation cancellation and return an empty 204 body."""
-        await _invoke(service.cancel_propagation, session_id)
+        await invoke(service.cancel_propagation, session_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @router.delete(
@@ -248,7 +248,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> Response:
         """Release one object without deleting the source video or other object states."""
-        await _invoke(service.delete_object, session_id, object_id)
+        await invoke(service.delete_object, session_id, object_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @router.post(
@@ -268,7 +268,7 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> VideoSessionResponse:
         """Reset derived state and expose the resulting session metadata."""
-        return await _invoke(service.reset_session, session_id)
+        return await invoke(service.reset_session, session_id)
 
     @router.delete(
         "/v1/videos/sessions/{session_id}",
@@ -288,30 +288,13 @@ def create_videos_router(service: VideoApiService) -> APIRouter:
         ],
     ) -> Response:
         """Release session state, temporary input, and tracker resources eagerly."""
-        await _invoke(service.delete_session, session_id)
+        await invoke(service.delete_session, session_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router
 
 
-async def _invoke[Resolved](
-    operation: Callable[..., Resolved | Awaitable[Resolved]],
-    *arguments: object,
-) -> Resolved:
-    """Run synchronous service entrypoints off-loop while preserving async services."""
-    if inspect.iscoroutinefunction(operation):
-        return await cast(Awaitable[Resolved], operation(*arguments))
-    return await _resolve(await asyncio.to_thread(operation, *arguments))
-
-
-async def _resolve[Resolved](value: Resolved | Awaitable[Resolved]) -> Resolved:
-    """Await a value that was obtained without blocking the ASGI event loop."""
-    if inspect.isawaitable(value):
-        return await cast(Awaitable[Resolved], value)
-    return value
-
-
-async def _encode_ndjson(events: VideoPropagationEventStream) -> AsyncIterator[bytes]:
+async def encode_ndjson(events: VideoPropagationEventStream) -> AsyncIterator[bytes]:
     """Serialize each source event as exactly one UTF-8 JSON line plus newline.
 
     A native propagation iterator advances one GPU frame at a time.  The HTTP

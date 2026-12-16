@@ -1,1 +1,1 @@
-"""Image labeling workflows for the SAM 3.1 MCP endpoint."""
+"""Project-local labeling client for the SAM 3.1 inference service."""

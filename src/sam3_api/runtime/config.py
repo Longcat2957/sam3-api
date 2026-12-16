@@ -70,6 +70,9 @@ class RuntimeConfig:
         max_image_pixels: Maximum decoded image area, preventing decompression
             bombs before a 1008px model resize is attempted.
         max_video_frames: Maximum decoded frames retained by one video session.
+        max_jobs: Slots for queued, running and retained asynchronous jobs combined.
+        job_ttl_seconds: Retention time after a job reaches a terminal state.
+        max_job_result_bytes: Maximum encoded result size per job.
     """
 
     service_mode: ServiceMode = ServiceMode.IMAGE
@@ -85,6 +88,9 @@ class RuntimeConfig:
     max_image_batch_upload_bytes: int = DEFAULT_MAX_IMAGE_BATCH_UPLOAD_BYTES
     max_image_pixels: int = 64_000_000
     max_video_frames: int = 1_800
+    max_jobs: int = 8
+    job_ttl_seconds: int = 900
+    max_job_result_bytes: int = 64 * 1024 * 1024
 
     @property
     def checkpoint_path(self) -> Path:
@@ -141,7 +147,15 @@ class RuntimeConfig:
         )
         raw_image_pixels = source.get(f"{ENVIRONMENT_PREFIX}MAX_IMAGE_PIXELS", "64000000")
         raw_video_frames = source.get(f"{ENVIRONMENT_PREFIX}MAX_VIDEO_FRAMES", "1800")
+
+        def job_limit(name: str, default: int) -> int:
+            variable = f"{ENVIRONMENT_PREFIX}{name}"
+            return _positive_int(source.get(variable, str(default)), variable=variable)
+
         return cls(
+            max_jobs=job_limit("MAX_JOBS", 8),
+            job_ttl_seconds=job_limit("JOB_TTL_SECONDS", 900),
+            max_job_result_bytes=job_limit("MAX_JOB_RESULT_BYTES", 64 * 1024 * 1024),
             service_mode=service_mode,
             model_directory=Path(raw_model_directory),
             checkpoint_filename=raw_checkpoint_filename,

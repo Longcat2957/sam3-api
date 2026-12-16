@@ -8,10 +8,8 @@ owner of admission, image decoding, session state, and inference.
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Sequence
 from typing import Annotated, NoReturn, Protocol, cast
 
 from fastapi import APIRouter, File, Form, HTTPException, Path, UploadFile, status
@@ -24,6 +22,7 @@ from sam3_api.api.contracts import (
     ImageSegmentationsResponse,
     ImageSessionResponse,
 )
+from sam3_api.api.invoke import invoke
 from sam3_api.runtime.config import (
     DEFAULT_MAX_IMAGE_BATCH_ITEMS,
     DEFAULT_MAX_IMAGE_BATCH_UPLOAD_BYTES,
@@ -121,12 +120,8 @@ def create_images_router(
         ],
     ) -> ImageSegmentationsResponse:
         """Read one image and invoke the injected stateless segmentation operation."""
-        request = _parse_prompt_request(request_json, field_name="request_json")
-        result = await _invoke(
-            service.segment,
-            await _read_upload(image, service.max_upload_bytes),
-            request,
-        )
+        payload, request = await read_image_input(image, request_json, service.max_upload_bytes)
+        result = await invoke(service.segment, payload, request)
         return ImageSegmentationsResponse(items=(result,))
 
     @router.post(
@@ -155,57 +150,12 @@ def create_images_router(
         optimization belong to the injected application service.  Preserving
         request order at this thin boundary makes the external contract stable.
         """
-        if not images:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail={"field": "images", "message": "at least one image is required"},
-            )
-        if len(images) > max_batch_items:
-            await _close_uploads(images)
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail={
-                    "field": "images",
-                    "message": (
-                        "image batch contains "
-                        f"{len(images)} items; limit is {max_batch_items}"
-                    ),
-                },
-            )
-
-        try:
-            requests = _parse_prompt_request_batch(
-                requests_json,
-                maximum_items=max_batch_items,
-            )
-            if len(images) != len(requests):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail={
-                        "field": "requests_json",
-                        "message": "requests_json length must equal the number of images",
-                    },
-                )
-
-            # The old route retained one ``bytes`` value for every upload before
-            # it invoked the service. Keep that all-or-nothing admission behavior,
-            # but bound both the list length and its total byte size first.
-            payloads: list[bytes] = []
-            aggregate_bytes = 0
-            for image in images:
-                payload, aggregate_bytes = await _read_batch_upload(
-                    image,
-                    per_image_limit=service.max_upload_bytes,
-                    aggregate_limit=max_batch_upload_bytes,
-                    aggregate_bytes=aggregate_bytes,
-                )
-                payloads.append(payload)
-        finally:
-            await _close_uploads(images)
-
+        inputs = await read_batch_inputs(
+            images, requests_json, service.max_upload_bytes, max_batch_items, max_batch_upload_bytes
+        )
         results: list[ImageSegmentationResult] = []
-        for payload, request in zip(payloads, requests, strict=True):
-            results.append(await _invoke(service.segment, payload, request))
+        for payload, request in inputs:
+            results.append(await invoke(service.segment, payload, request))
         return ImageSegmentationsResponse(items=tuple(results))
 
     @router.post(
@@ -222,7 +172,7 @@ def create_images_router(
         ],
     ) -> ImageSessionResponse:
         """Delegate cached visual-embedding creation without importing model code."""
-        return await _invoke(
+        return await invoke(
             service.create_session,
             await _read_upload(image, service.max_upload_bytes),
         )
@@ -244,7 +194,7 @@ def create_images_router(
         ],
     ) -> ImageSessionResponse:
         """Return cached image session metadata through the injected service."""
-        return await _invoke(service.get_session, session_id)
+        return await invoke(service.get_session, session_id)
 
     @router.post(
         "/v1/images/sessions/{session_id}/prompts",
@@ -264,7 +214,7 @@ def create_images_router(
         request: ImagePromptRequest,
     ) -> ImageSegmentationResult:
         """Use an ordinary JSON prompt body because this route has no binary input."""
-        return await _invoke(service.predict_session, session_id, request)
+        return await invoke(service.predict_session, session_id, request)
 
     @router.delete(
         "/v1/images/sessions/{session_id}",
@@ -284,33 +234,76 @@ def create_images_router(
         ],
     ) -> Response:
         """Make deletion explicit while leaving idempotency/error policy to the service."""
-        await _invoke(service.delete_session, session_id)
+        await invoke(service.delete_session, session_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router
 
 
-async def _resolve[Resolved](value: Resolved | Awaitable[Resolved]) -> Resolved:
-    """Await a value that was obtained without blocking the ASGI event loop."""
-    if inspect.isawaitable(value):
-        return await cast(Awaitable[Resolved], value)
-    return value
+type ImageInput = tuple[bytes, ImagePromptRequest]
 
 
-async def _invoke[Resolved](
-    operation: Callable[..., Resolved | Awaitable[Resolved]],
-    *arguments: object,
-) -> Resolved:
-    """Call sync GPU services off-loop while preserving async fake/service support.
+async def read_image_input(
+    image: UploadFile, request_json: str, max_upload_bytes: int
+) -> ImageInput:
+    """Detach one validated request from the multipart upload before dispatch."""
+    request = _parse_prompt_request(request_json, field_name="request_json")
+    return await _read_upload(image, max_upload_bytes), request
 
-    A FastAPI async route must not execute a multi-second CUDA forward directly
-    on its event loop: doing so would prevent concurrent requests from reaching
-    the application's bounded GPU queue. Synchronous operations therefore run
-    in Starlette's shared worker pool; the service itself serializes GPU work.
-    """
-    if inspect.iscoroutinefunction(operation):
-        return await _resolve(operation(*arguments))
-    return await _resolve(await asyncio.to_thread(operation, *arguments))
+
+async def read_batch_inputs(
+    images: list[UploadFile],
+    requests_json: str,
+    max_upload_bytes: int,
+    max_batch_items: int,
+    max_batch_upload_bytes: int,
+) -> list[ImageInput]:
+    """Validate every prompt and byte limit before any item reaches inference."""
+    if not images:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"field": "images", "message": "at least one image is required"},
+        )
+    if len(images) > max_batch_items:
+        await _close_uploads(images)
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={
+                "field": "images",
+                "message": (
+                    f"image batch contains {len(images)} items; limit is {max_batch_items}"
+                ),
+            },
+        )
+
+    try:
+        requests = _parse_prompt_request_batch(
+            requests_json,
+            maximum_items=max_batch_items,
+        )
+        if len(images) != len(requests):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "field": "requests_json",
+                    "message": "requests_json length must equal the number of images",
+                },
+            )
+
+        payloads: list[bytes] = []
+        aggregate_bytes = 0
+        for image in images:
+            payload, aggregate_bytes = await _read_batch_upload(
+                image,
+                per_image_limit=max_upload_bytes,
+                aggregate_limit=max_batch_upload_bytes,
+                aggregate_bytes=aggregate_bytes,
+            )
+            payloads.append(payload)
+    finally:
+        await _close_uploads(images)
+
+    return list(zip(payloads, requests, strict=True))
 
 
 async def _read_upload(upload: UploadFile, maximum_bytes: int) -> bytes:
@@ -367,10 +360,7 @@ async def _read_batch_upload(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail={
                     "field": "images",
-                    "message": (
-                        "combined image batch exceeds byte limit "
-                        f"({aggregate_limit})"
-                    ),
+                    "message": (f"combined image batch exceeds byte limit ({aggregate_limit})"),
                 },
             )
         chunks.append(chunk)

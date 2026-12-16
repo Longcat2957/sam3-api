@@ -12,7 +12,7 @@ from pycocotools import mask as coco
 
 from sam3_api.api.contracts import ImageSegmentationCandidateResponse, ImageSegmentationResult
 from sam3_api.errors import ErrorCode, Sam3ApiError
-from sam3_api.labeling.backend import ImageBackend
+from sam3_api.labeling.backend import segment_concepts
 from sam3_api.labeling.labeler import Labeler
 from sam3_api.labeling.masks import Mask, tiles
 
@@ -42,7 +42,7 @@ def test_api_closes_session_even_on_service_error() -> None:
         Sam3ApiError(ErrorCode.REQUEST_REJECTED, "queue full"),
     ]
     with pytest.raises(Sam3ApiError, match="queue full"):
-        ImageBackend(image, Mock()).concepts(b"data", ["car", "truck"], 0.3)
+        segment_concepts(image, b"data", ["car", "truck"], 0.3)
     image.create_session.assert_called_once_with(b"data")
     assert [c.args[1].text for c in image.predict_session.call_args_list] == ["car", "truck"]
     image.delete_session.assert_called_once_with(57)

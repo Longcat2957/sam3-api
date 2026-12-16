@@ -1,89 +1,116 @@
 # SAM 3.1 이미지 라벨링
 
-처음이라면 [Docker 실행과 샘플 5장 검수](../README.md#docker-실행하기)부터 진행한다.
-이 문서에서는 MCP 클라이언트 연결을 확인하고, 검수 중 발견한 오류를 보정한 뒤
-전체 데이터셋을 COCO 또는 YOLO로 내보내는 방법을 다룬다.
+[서버 실행과 Codex 등록](../README.md#docker-실행하기)을 마치면 프로젝트마다 같은 서버를 쓸 수 있다.
+GPU 서버는 입력 이미지와 프롬프트를 받고 점수, 박스, RLE 마스크를 반환한다.
+클라이언트는 파일 선택, 타일 분할, 결과 재사용, 검수와 내보내기를 담당한다.
+
+| 실행 위치 | 실행 방법 | 입력과 출력 |
+| --- | --- | --- |
+| GPU PC | `docker run … sam3-api:3.1` | REST와 HTTP MCP로 전달한 요청을 추론하고 응답을 반환 |
+| Codex PC | `sam3-label mcp`를 Docker에서 실행 | stdio MCP 도구 6개로 현재 프로젝트의 이미지를 처리하고 결과를 저장 |
+| 터미널 | [`sam3_label` 함수](../README.md#터미널에서-직접-라벨링하기) | 같은 도구를 명령어와 JSON 인자로 호출 |
+
+같은 PC에서도 GPU 서버는 한 번만 시작한다. 모든 예제의 `sam3_label`은 README의 셸 함수를 사용한다.
 
 ## 데이터셋과 경로 확인
 
-첫 명령으로 모델과 마운트 상태를 확인한다. `workspace_available`이 `true`이면
-두 번째 명령으로 이미지 수와 경로를 확인한다.
-
 ```bash
-docker exec sam3-api sam3-label status
-docker exec sam3-api sam3-label status '{"folder":"."}'
+sam3_label status '{"folder":"."}'
 ```
 
 | 확인할 값 | 의미와 조치 |
 | --- | --- |
-| `ready` | `false`이면 `curl -i http://127.0.0.1:8000/health/ready`가 200이 될 때까지 기다린다. 계속 실패하면 `docker logs --tail 50 sam3-api`로 확인한다. |
-| `workspace_available` | `false`이면 실행 명령의 `--mount`가 호스트의 데이터셋을 `/data`에 연결하는지 확인한다. |
-| `can_write` | `false`이면 컨테이너 실행 사용자가 데이터셋 폴더에 `sam3-output/`을 만들고 그 안에 쓸 수 있는지 확인한다. |
-| `images`, `sample` | 전체 이미지 수와 최대 5개의 경로 예시를 표시한다. 파일을 찾지 못하면 아래 경로 규칙을 확인한다. |
+| `ready` | `false`이면 서버의 `/health/ready`가 200인지 확인한다. 이미지 추론은 `image` 또는 `all` 모드가 필요하다. |
+| `can_write` | `false`이면 현재 사용자가 프로젝트에 `sam3-output/`을 만들고 쓸 수 있는지 확인한다. |
+| `images`, `sample` | 이미지 수와 최대 5개의 경로 예시를 표시한다. 파일이 보이지 않으면 클라이언트를 실행한 폴더를 확인한다. |
 
-`folder`는 `/data` 기준 상대 경로다. `.`은 데이터셋 전체, `images`는 그 아래의
-`images/` 폴더를 뜻한다. 여러 데이터셋을 묶어서 마운트했다면 `folder`로 대상 폴더를 고른다.
+라벨링 클라이언트의 `-v .:/work -w /work`는 실행할 때의 현재 폴더를 작업 공간으로 사용한다.
+Codex에서는 새 세션을 시작한 프로젝트가 기준이다. 세션 중에 셸에서 `cd`를 실행해도 이미 시작한 MCP 프로세스의 기준은 바뀌지 않는다.
+프로젝트 A의 `im-` 또는 `batch-` ID는 A의 `sam3-output/` 안에서 찾는다. 서버 재시작 후에도
+이 폴더와 원본이 남아 있으면 미리보기와 내보내기를 다시 실행할 수 있다.
+
+`folder`에 `.`을 주면 프로젝트 전체, `images`를 주면 해당 하위 폴더를 처리한다.
 절대 경로, 상위 경로(`..`), 숨김 경로, 심볼릭 링크, 출력 폴더는 입력으로 쓸 수 없다.
 단일 프레임의 JPG, JPEG, PNG, BMP, TIF, TIFF, WebP 파일을 지원한다.
 
-## MCP 클라이언트 연결
+## 원격 서버 연결
 
-[Codex에 등록](../README.md#codex로-라벨링하기)한 뒤 새 세션에서 `/mcp`로 도구 목록을 확인한다.
-`image`(기본)와 `all`에서 `/mcp`가 열리고 `video`에서는 열리지 않는다.
-REST와 MCP가 같은 이미지 추론 객체와 GPU 대기열을 쓴다. 모델이 준비되기 전에도 도구 조회는 가능하다.
-
-[Codex MCP 문서](https://developers.openai.com/codex/mcp/)에서 설명하는
-`instructions`를 통해 서버가 연결 시 작업 순서를 전달한다. 도구 목록에는 각 도구의
-입력 스키마와 예시가 포함된다. 별도의 Skill이나 프로젝트별 설정 파일을 만들지 않는다.
-이전에 프로젝트에 등록한 같은 이름의 stdio 설정이 있으면 해당 항목을 정리한다.
-예전에 복사한 Skill과 다른 사용자 파일은 서버가 변경하지 않는다.
-
-다른 MCP 호스트에서는 전송 방식을 **Streamable HTTP**로 고르고 같은 URL을 등록한다.
-`instructions`를 모델에게 전달하지 않는 호스트도 있으므로 짧은 프롬프트를 추가할 수 있다.
-
-> Call one SAM tool at a time. Start with sam3_status. Copy relative paths,
-> full class names and result IDs exactly. Use sam3_batch with limit 5 for a sample.
-> Use sam3_refine for a box or clicks. Review before exporting.
-
-### HTTP 연결 테스트
-
-다음 요청은 MCP 초기화 응답을 확인한다. 브라우저에서 주소를 여는 GET 요청과 다르다.
+GPU PC에서는 [기본 실행 명령](../README.md#docker-실행하기)대로 서버를 로컬 포트에 둔다.
+예를 들어 클라이언트 PC에서 SSH로 GPU PC에 접속할 수 있다면 다음 터널을 열어 둔다.
+`user@gpu-host`는 실제 접속 계정과 호스트로 바꾼다.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}'
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 user@gpu-host
 ```
 
-### 함수 호출을 지원하는 모델 연결
+클라이언트 PC에서 `curl -i http://127.0.0.1:8000/health/ready`를 확인한 뒤
+[README의 Codex 또는 CLI 명령](../README.md#codex로-라벨링하기)을 그대로 사용한다.
+클라이언트도 같은 Docker 이미지를 사용하며 GPU는 필요 없다. 서버와 데이터 폴더를 공유하지 않는다.
 
-다음 명령은 도구 6개의 이름, 설명, 입력 스키마를 함수 목록으로 출력한다.
+서버 주소나 포트가 다르면 클라이언트의 `docker run`에서 `--entrypoint` 앞에
+`-e SAM3_API_URL=http://127.0.0.1:18000`처럼 **REST 기본 주소**를 넣는다.
+경로에 `/mcp`나 `/v1`을 붙이지 않는다. 주소는 클라이언트 실행자가 정하며 도구 인자로는 바꿀 수 없다.
+기본 예제의 `--network host`는 Linux Docker Engine 기준이다.
 
-```bash
-docker exec sam3-api sam3-label tools
-```
+## 다른 모델 연결
 
-호스트 프로그램은 이 목록을 모델에 제공할 수 있다. MCP로 직접 조회할 때는 `tools/list` 응답에서
-각 도구의 `name`, `description`, `inputSchema`를 함수 이름, 설명, 매개변수로 매핑한다.
-모델이 선택한 도구는 `tools/call`로 호출한다. 이 서버는 HTTP 요청 사이에 세션 ID를 유지할 필요가 없다.
-아래 셸 함수로도 MCP 요청을 재현할 수 있다.
+프로젝트 파일을 다루려면 [Codex 등록 명령](../README.md#codex로-라벨링하기)에서
+`-- docker` 뒤의 인자를 사용해 호스트가 프로젝트 폴더에서 `docker`를 시작하고 stdio MCP로 연결한다.
+`-i`는 표준 입력을 유지하며 `--entrypoint sam3-label`은 CUDA 시작 배너가 MCP 메시지에 섞이는 것을 막는다.
+서버가 전달한 `instructions`를 모델에게 전달하지 않는 호스트는 다음 지침을 사용할 수 있다.
 
-```bash
-sam3_call() {
-  curl -fsS http://127.0.0.1:8000/mcp \
-    -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' \
-    -H 'MCP-Protocol-Version: 2025-06-18' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"sam3_$1\",\"arguments\":$2}}"
+> Start with sam3_status. Use project-relative paths and full English class names.
+> Run sam3_batch with limit 5, then inspect a sam3_visualize preview.
+> Copy returned result IDs exactly. Report failures separately from empty images.
+
+함수 호출만 지원하는 모델에는 `sam3_label tools`가 출력하는 함수 목록을 전달한다.
+호스트 프로그램이 선택된 함수 이름과 JSON 인자를 별도 인자로 넘긴다. 모델이 만든 문자열을 셸 명령으로 실행하지 않는다.
+예를 들어 `sam3_label sam3_status '{"folder":"."}'`와 `sam3_label status '{"folder":"."}'`는 같은 호출이다.
+
+## 추론용 HTTP MCP
+
+이미지 바이트를 직접 전달할 수 있는 호스트는 `http://127.0.0.1:8000/mcp`에
+Streamable HTTP로 연결할 수 있다. 이 주소에서는 세 가지 추론 도구만 제공한다.
+
+| 도구 | 인자 | 응답 |
+| --- | --- | --- |
+| `sam3_status` | `{}` | 준비 상태, 모델과 입력 한도 |
+| `sam3_segment` | `image_base64`, `labels`, 선택적 `threshold` | `items`에 클래스별 `label`, 원본 크기와 `candidates` |
+| `sam3_refine` | `image_base64`, `box` 또는 `points` | 원본 크기와 `candidates` |
+
+`image_base64`는 클라이언트 코드가 파일을 읽어 만든 표준 Base64 문자열이다.
+경로, URL, `data:` 접두사와 줄바꿈은 넣지 않는다. 모델에게 긴 문자열을 복사시키지 않는다.
+후보마다 `score`, `box_xyxy`, `mask`가 있다. 파일로 남기려면 응답을 클라이언트에서 저장한다.
+일반 업로드에는 Base64 변환이 필요 없는 [REST multipart](API_USAGE.md)를 사용할 수 있다.
+
+아래 예제는 Python 표준 라이브러리로 이미지 한 장을 보내고 응답을 현재 폴더에 저장한다.
+
+```python
+import base64
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+args = {
+    "image_base64": base64.b64encode(Path("images/01.jpg").read_bytes()).decode("ascii"),
+    "labels": ["person", "car"],
 }
-sam3_call status '{"folder":"."}'
+payload = {
+    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {"name": "sam3_segment", "arguments": args},
+}
+headers = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-06-18",
+}
+request = Request("http://127.0.0.1:8000/mcp", json.dumps(payload).encode(), headers)
+with urlopen(request, timeout=120) as response:
+    result = json.load(response)["result"]
+if result.get("isError"):
+    raise RuntimeError(result["content"])
+Path("result.json").write_text(json.dumps(result["structuredContent"]))
 ```
-
-위 셸 함수는 고정된 도구 이름과 JSON을 사용한다. 모델이 만든 명령을 셸에서 실행하지 않는다.
-JSON 응답은 `result.isError`를 확인한 뒤 `result.structuredContent`를 사용한다.
-미리보기 응답의 `result.content`에는 JPEG가 포함된다. 텍스트 전용 호스트에서는
-`sam3-output/IM_ID.jpg`를 열어 검수한다.
 
 ## 샘플과 검수
 
@@ -96,17 +123,14 @@ JSON 응답은 `result.isError`를 확인한 뒤 `result.structuredContent`를 �
 | `sam3_batch` | `folder`, `labels` | `batch-` ID, 클래스별 개수, 빈 이미지·실패·재사용 수, 결과 예시 최대 3개 |
 | `sam3_export` | `result`에 `im-` 또는 `batch-` ID | 새 출력 폴더, 이미지·객체 수, 실패로 제외된 이미지 수 |
 
-아래 예제는 [컨테이너 CLI](../README.md#터미널에서-직접-라벨링하기)를 사용한다.
-HTTP로 직접 호출하려면 `docker exec sam3-api sam3-label` 대신 앞에서 정의한
-`sam3_call` 셸 함수를 쓴다. HTTP 응답에서 아래 ID는 `result.structuredContent` 안에 있다.
-
+이하 예제는 로컬 파일을 다루는 [클라이언트 CLI](../README.md#터미널에서-직접-라벨링하기)를 사용한다.
 `IM_ID`는 한 장을 처리한 응답의 `result` 또는 배치 응답의 `sample[0].result`다.
 `BATCH_ID`는 배치 응답의 최상위 `result`, `EDIT_ID`는 보정 후 반환된 새 `result`다.
 
 ```bash
-docker exec sam3-api sam3-label segment '{"image":"images/01.jpg","labels":["person","car"]}'
-docker exec sam3-api sam3-label visualize '{"result":"IM_ID"}'
-docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":5}'
+sam3_label segment '{"image":"images/01.jpg","labels":["person","car"]}'
+sam3_label visualize '{"result":"IM_ID"}'
+sam3_label batch '{"folder":"images","labels":["person","car"],"limit":5}'
 ```
 
 - `labels`의 구체적인 명사구를 그대로 클래스 이름으로 사용한다. 여러 클래스는 한 이미지
@@ -126,8 +150,8 @@ docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","ca
 실제 이미지에 맞게 바꾼다. 보정이 끝나면 새 `result` 값을 `EDIT_ID`에 넣어 미리 본다.
 
 ```bash
-docker exec sam3-api sam3-label refine '{"image":"images/01.jpg","label":"person","previous":"IM_ID","object_id":1,"points":[[120,180,1],[190,210,0]]}'
-docker exec sam3-api sam3-label visualize '{"result":"EDIT_ID"}'
+sam3_label refine '{"image":"images/01.jpg","label":"person","previous":"IM_ID","object_id":1,"points":[[120,180,1],[190,210,0]]}'
+sam3_label visualize '{"result":"EDIT_ID"}'
 ```
 
 `previous`를 지정하면 기존 마스크를 사용해 1부터 시작하는 해당 객체만 교체하고 나머지를
@@ -145,10 +169,10 @@ docker exec sam3-api sam3-label visualize '{"result":"EDIT_ID"}'
 아래 COCO 예제는 보정한 이미지 한 장을 반영한다. 보정이 없으면 `edits`를 생략한다.
 
 ```bash
-docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":0}'
-docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"coco","edits":["EDIT_ID"]}'
-docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"yolo_detection"}'
-docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"yolo_segmentation"}'
+sam3_label batch '{"folder":"images","labels":["person","car"],"limit":0}'
+sam3_label export '{"result":"BATCH_ID","format":"coco","edits":["EDIT_ID"]}'
+sam3_label export '{"result":"BATCH_ID","format":"yolo_detection"}'
+sam3_label export '{"result":"BATCH_ID","format":"yolo_segmentation"}'
 ```
 
 `edits`는 해당 내보내기에만 적용된다. 같은 클래스 목록으로 보정한 이미지별 최종 ID를
@@ -172,6 +196,6 @@ YOLO에서는 같은 폴더의 `01.jpg`와 `01.png`처럼 라벨 경로가 충�
 SAM3_TEST_IMAGE=sam3-api:3.1 SAM3_TEST_GPU=0 uv run pytest tests/labeling
 ```
 
-GPU Docker 테스트는 임시 데이터셋만 연결한다. 로컬 포트로 MCP에 접속해서 사용 지침과
-여섯 도구를 확인하고, 합성 이미지 두 장으로 추론부터 보정·검수·내보내기까지 실행한다.
-종료할 때 테스트 컨테이너를 정리한다.
+테스트는 데이터셋 마운트 없이 GPU 서버를 띄우고, 임시 프로젝트에서 별도의 stdio 클라이언트를 시작한다.
+합성 이미지로 라벨링 도구 6개와 내보내기 세 형식을 검증하고, 두 번째 프로젝트의 경로 분리와
+HTTP MCP 직접 추론을 확인한다. 종료할 때 테스트 컨테이너를 정리한다.

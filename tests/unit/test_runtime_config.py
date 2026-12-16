@@ -23,6 +23,11 @@ def test_default_runtime_config_uses_local_native_checkpoint() -> None:
     assert config.max_image_batch_upload_bytes == 64 * 1024 * 1024
     assert config.max_image_pixels == 64_000_000
     assert config.max_video_frames == 1_800
+    assert (config.max_jobs, config.job_ttl_seconds, config.max_job_result_bytes) == (
+        8,
+        900,
+        64 * 1024 * 1024,
+    )
 
 
 def test_runtime_config_parses_explicit_values() -> None:
@@ -42,6 +47,9 @@ def test_runtime_config_parses_explicit_values() -> None:
             "SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES": "23456",
             "SAM3_MAX_IMAGE_PIXELS": "67890",
             "SAM3_MAX_VIDEO_FRAMES": "345",
+            "SAM3_MAX_JOBS": "4",
+            "SAM3_JOB_TTL_SECONDS": "30",
+            "SAM3_MAX_JOB_RESULT_BYTES": "2048",
         }
     )
 
@@ -57,11 +65,15 @@ def test_runtime_config_parses_explicit_values() -> None:
     assert config.max_image_batch_upload_bytes == 23456
     assert config.max_image_pixels == 67890
     assert config.max_video_frames == 345
+    assert (config.max_jobs, config.job_ttl_seconds, config.max_job_result_bytes) == (4, 30, 2048)
 
 
 @pytest.mark.parametrize(
     ("environment", "message"),
     [
+        ({"SAM3_MAX_JOBS": "0"}, "SAM3_MAX_JOBS"),
+        ({"SAM3_JOB_TTL_SECONDS": "-1"}, "SAM3_JOB_TTL_SECONDS"),
+        ({"SAM3_MAX_JOB_RESULT_BYTES": "0"}, "SAM3_MAX_JOB_RESULT_BYTES"),
         ({"SAM3_SERVICE_MODE": "invalid"}, "SAM3_SERVICE_MODE"),
         ({"SAM3_MAX_QUEUE_DEPTH": "0"}, "SAM3_MAX_QUEUE_DEPTH"),
         ({"SAM3_SESSION_TTL_SECONDS": "not-a-number"}, "SAM3_SESSION_TTL_SECONDS"),

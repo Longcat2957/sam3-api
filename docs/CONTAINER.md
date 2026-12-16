@@ -2,7 +2,7 @@
 
 `sam3-api:3.1`에 가중치와 GPU API가 포함되어 있다. 같은 FastAPI worker가
 `/mcp`에서 Streamable HTTP와 사용 지침을 제공한다. 이미 빌드한 이미지로
-라벨링을 시작하려면 [데이터셋 연결과 MCP 설정](../README.md#docker-실행하기)을 따른다.
+라벨링을 시작하려면 [서버 실행과 Codex 연결](../README.md#docker-실행하기)을 따른다.
 
 ## 모델 자산
 
@@ -50,12 +50,13 @@ docker build -t sam3-api:3.1 -t sam3-api:local .
 ```
 
 최종 이미지에는 빌드용 uv, 의존성 캐시, 호스트 가상환경을 복사하지 않는다.
-기본 명령은 단일 GPU worker를 시작하고 MCP와 CLI는 같은 컨테이너의 API를 사용한다.
+기본 명령은 GPU 추론 서버를 시작한다. 라벨링은 같은 이미지에서 `sam3-label`을
+진입점으로 실행한 별도 클라이언트가 담당한다. 이 프로세스에는 GPU를 할당하지 않는다.
 
 ## Docker 실행
 
-[이미지 라벨링](AGENT_LABELING.md)에는 작업 폴더를 `/data`로 연결한다.
-아래 예시는 HTTP API만 실행할 때 사용한다. GPU 번호는 환경에 맞게 조정한다.
+이미지와 비디오 추론을 함께 사용하는 예제다. GPU 번호는 환경에 맞게 조정한다.
+프로젝트 파일은 클라이언트가 관리하며 서버에 데이터셋을 마운트할 필요가 없다.
 
 ```bash
 docker run -d --name sam3-api --pull=never --gpus device=0 \
@@ -77,24 +78,15 @@ Docker Compose v2와 NVIDIA Container Toolkit이 준비된 GPU host에서는 다
 예제를 쓴다.
 
 ```bash
-mkdir -p data
-SAM3_DATA_DIR="$PWD/data" SAM3_UID="$(id -u)" SAM3_GID="$(id -g)" docker compose up -d --build
+docker compose up -d --build
 curl -fsS http://127.0.0.1:8000/health/live
 curl -i http://127.0.0.1:8000/health/ready
 ```
 
-`SAM3_DATA_DIR`의 기본값은 `./data`이며 컨테이너의 `/data`에 연결된다.
-`SAM3_UID`와 `SAM3_GID`는 기본값이 각각 10001이다. 호스트 사용자로 실행하면
-결과물을 해당 사용자가 직접 읽고 수정할 수 있다. Compose의 기본 포트는
-`127.0.0.1:8000`에만 공개된다. `image` 또는 `all` 모드로 실행한 뒤
-[Codex 연결 방법](../README.md#codex로-라벨링하기)에 따라 MCP URL을 한 번 등록한다.
-
-Compose로 실행한 경우 [터미널 예제](../README.md#터미널에서-직접-라벨링하기)의
-`docker exec sam3-api`를 `docker compose exec -T sam3-api`로 바꿔 저장소 루트에서 실행한다.
-
-```bash
-docker compose exec -T sam3-api sam3-label status '{"folder":"."}'
-```
+Compose는 서버만 실행하며 포트를 `127.0.0.1:8000`에 공개한다.
+[Codex 등록](../README.md#codex로-라벨링하기)과 [CLI](../README.md#터미널에서-직접-라벨링하기)는
+클라이언트 PC에서 실행한다. Compose로 빌드한 이미지만 있는 경우 예제의 `sam3-api:3.1`을
+`sam3-api:local`로 바꾼다.
 
 [`compose.yaml`](../compose.yaml)은 GPU 한 장을 단일 Uvicorn worker에 주고,
 read-only root filesystem과 `/tmp/sam3-api` 8 GiB tmpfs를 쓴다. 이 scratch는
@@ -146,6 +138,23 @@ tracked object `16`개다. `SAM3_MAX_IMAGE_BATCH_ITEMS`,
 `SAM3_MAX_IMAGE_BATCH_UPLOAD_BYTES`, `SAM3_MAX_VIDEO_OBJECTS_PER_SESSION`으로
 target GPU와 worker RAM에 맞게 조정하며, 실제 선택값은 `/v1/runtime`에서
 확인한다.
+
+## 비동기 작업 한도
+
+[비동기 추론 작업](API_USAGE.md#비동기-추론-작업)은 같은 서버 프로세스의 메모리에 보관한다.
+외부 브로커나 데이터베이스는 사용하지 않는다. 한 번에 한 작업씩 제출 순서로 처리하고
+동기 요청과 같은 GPU 실행 제어를 적용한다. 작업을 여러 개 제출해도 모델 복사본이 늘어나지 않는다.
+
+| 환경 변수 | 기본값 | 용도 |
+| --- | --- | --- |
+| `SAM3_MAX_JOBS` | `8` | 입력을 읽는 중인 작업, 대기, 실행, 보관 중인 종료 작업을 합한 최대 개수 |
+| `SAM3_JOB_TTL_SECONDS` | `900` | 성공·실패·취소 후 작업 상태와 결과를 유지할 시간 |
+| `SAM3_MAX_JOB_RESULT_BYTES` | `67108864` | 작업 하나에 보관할 JSON 또는 NDJSON의 최대 바이트 수 |
+
+모두 양의 정수다. `SAM3_MAX_QUEUE_DEPTH`는 GPU 실행 대기열에 적용되는 별도 설정이다.
+대기 중에는 업로드 바이트를, 완료 후에는 응답 바이트를 보관하므로 호스트 RAM에 맞춰 값을 조정한다.
+예를 들어 기본 설정에서 8개 작업이 각각 결과 한도를 채우면 결과 데이터만 512 MiB를 차지한다.
+클라이언트는 다운로드 후 작업을 삭제하면 다음 작업에 바로 해당 슬롯을 사용할 수 있다.
 
 ## 개발용 검사
 

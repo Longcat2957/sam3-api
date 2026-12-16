@@ -6,9 +6,10 @@ route만, `all`은 둘 다 노출한다. GPU worker가 준비되기 전에는 �
 말고 `/health/ready`가 `200`인지 먼저 확인한다.
 
 GPU 서비스는 인증, 사용자별 권한, 외부 URL 입력을 제공하지 않는다.
-`image`와 `all` 모드는 [이미지 라벨링 MCP](AGENT_LABELING.md)도 제공한다.
+`image`와 `all` 모드에서는 이미지 데이터를 직접 받는 [추론용 HTTP MCP](AGENT_LABELING.md#추론용-http-mcp)도 제공한다.
 `/mcp`는 Streamable HTTP용 ASGI 경로이며 REST OpenAPI 문서에는 포함되지 않는다.
-라벨링하려면 데이터셋을 `/data`에 연결한다.
+프로젝트 경로를 다루는 [라벨링 도구](../README.md#codex로-라벨링하기)는 클라이언트에서 실행한다.
+서버는 데이터셋 경로나 출력 경로를 받지 않는다.
 사설 ingress 또는 network policy 뒤에서 운영하고, session ID를 권한 토큰으로
 취급하지 않는다.
 
@@ -43,6 +44,143 @@ curl -sS "$BASE_URL/openapi.json"
 ASGI lifespan은 HTTP worker를 먼저 열고 local checkpoint load/warm-up을
 관리되는 background task에서 수행하므로, 긴 model startup 중에도 liveness와
 OpenAPI는 응답한다.
+
+## 비동기 추론 작업
+
+추론이 끝날 때까지 HTTP 연결을 열어 두기 어려우면 작업으로 제출한다.
+이 방식은 REST 클라이언트가 선택한다. 기존 라벨링 CLI와 MCP 도구의 호출 방식은 그대로 유지된다.
+기존 동기 경로와 입력 필드, 업로드 제한, 결과 형식이 같다. **업로드는 요청 중에 완료**한다.
+업로드와 요청 형식 검증이 끝나면 서버가 `202 Accepted`, `Location`, `Retry-After: 1`을 반환한다.
+파일 디코딩과 GPU 추론은 제출 후에 실행하므로 유효하지 않은 이미지나 만료된 비디오 세션은 작업 실패로 보고될 수 있다.
+
+| 제출 경로 (POST) | 실행 모드 | 입력 | 완료된 결과 |
+| --- | --- | --- | --- |
+| `/v1/async/images/segmentations` | `image`, `all` | multipart `image`와 `request_json` | JSON `items` 1개 |
+| `/v1/async/image-batches/segmentations` | `image`, `all` | 반복 `images`와 `requests_json` | 입력 순서대로 JSON `items` |
+| `/v1/async/videos/sessions/{session_id}/propagations` | `video`, `all` | 추적 방향, 선택적 시작 프레임과 객체 ID | 프레임별 NDJSON |
+
+### 이미지 배치 제출
+
+```bash
+BASE_URL=http://127.0.0.1:8000
+curl -i "$BASE_URL/v1/async/image-batches/segmentations" \
+  -F 'images=@images/01.jpg;type=image/jpeg' \
+  -F 'images=@images/02.jpg;type=image/jpeg' \
+  -F 'requests_json=[{"text":"person"},{"text":"car"}]'
+```
+
+응답 예시에서 `job_id`는 요청마다 다르다. `Location` 헤더에는 작업 조회 경로 `/v1/jobs/{job_id}`가 들어 있다.
+
+```json
+{
+  "job_id": "83d5bcdf25d244c3b71a6332d2a99951",
+  "kind": "image_batch",
+  "status": "queued",
+  "completed": 0,
+  "total": 2,
+  "error": null,
+  "expires_at": null
+}
+```
+
+### 상태 확인과 결과 저장
+
+아래 `JOB_ID`를 응답의 실제 ID로 바꾼다. `completed`는 처리한 이미지 수 또는 출력 프레임 수다.
+`total`은 한 장이면 1, 배치이면 이미지 수, 비디오는 `null`이다.
+
+```bash
+JOB_URL="$BASE_URL/v1/jobs/JOB_ID"
+curl -fsS "$JOB_URL"
+```
+
+- `queued`는 대기 중, `running`은 실행 중, `cancelling`은 취소 처리 중이다. `Retry-After` 초 뒤에 다시 조회한다.
+- `succeeded`이면 `/result`에서 결과를 여러 번 받을 수 있다. `failed`이면 `error.code`, `error.message`, `error.retryable`을 확인한다.
+- `cancelled` 또는 `failed` 상태의 부분 결과는 제공하지 않는다. 배치 중 한 장이 실패하면 해당 배치가 실패한다.
+- `GET /result`는 처리 중이면 상태와 `202`, 성공하면 결과와 `200`, 실패 또는 취소 시 `409`를 반환한다.
+  만료되거나 삭제된 작업은 `404`다. 다운로드를 자동화한다면 `200` 응답일 때만 결과로 저장한다.
+
+다음 명령은 `succeeded`를 확인한 후 실행한다. 저장에 성공한 후 작업을 삭제하면 즉시 슬롯을 다시 사용할 수 있다.
+
+```bash
+curl -fsS "$JOB_URL/result" -o result.json && \
+  curl -fsS -X DELETE "$JOB_URL"
+```
+
+### Python에서 결과를 기다리는 예제
+
+아래 예제는 프로젝트 의존성인 `httpx2`를 사용한다. 응답의 `Location`으로 상태를 확인하고
+`Retry-After`에 맞춰 다시 조회한다. 10분 안에 끝나지 않으면 작업 주소를 남기고 대기를 멈춘다.
+클라이언트가 대기를 멈춰도 서버의 작업은 계속 실행된다.
+
+```python
+import json
+import time
+from pathlib import Path
+
+import httpx2
+
+with httpx2.Client(base_url="http://127.0.0.1:8000", timeout=120) as client:
+    with Path("images/01.jpg").open("rb") as image:
+        accepted = client.post(
+            "/v1/async/images/segmentations",
+            files={"image": ("01.jpg", image, "image/jpeg")},
+            data={"request_json": json.dumps({"text": "person"})},
+        )
+    accepted.raise_for_status()
+    path = accepted.headers["Location"]
+    print(path)
+    deadline = time.monotonic() + 600
+    while True:
+        response = client.get(path)
+        response.raise_for_status()
+        job = response.json()
+        if job["status"] == "succeeded":
+            break
+        if job["status"] in ("failed", "cancelled"):
+            raise RuntimeError(job)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(path)
+        time.sleep(int(response.headers.get("Retry-After", "1")))
+
+    result = client.get(path + "/result")
+    result.raise_for_status()
+    if result.status_code == 200:
+        Path("result.json").write_bytes(result.content)
+        client.delete(path).raise_for_status()
+```
+
+### 비디오 추적과 취소
+
+먼저 기존 비디오 API로 세션을 생성하고 추적할 객체에 프롬프트를 지정한다.
+아래 `SESSION_ID`를 비디오 세션 ID로 바꾼다. 작업은 실행을 시작할 때 세션의 상태를 사용하므로
+완료될 때까지 프롬프트를 변경하거나 세션을 삭제하지 않는다. 장시간 대기하면 세션이 만료될 수 있다.
+
+```bash
+curl -i "$BASE_URL/v1/async/videos/sessions/SESSION_ID/propagations" \
+  -H 'Content-Type: application/json' -d '{"direction":"forward"}'
+```
+
+반환된 **작업 ID**로 위와 같이 `JOB_URL`을 지정하고 상태를 조회한다.
+완료된 추적 결과는 `curl -fsS "$JOB_URL/result" -o frames.ndjson`으로 저장한다.
+추적 도중에 프레임을 바로 읽거나 보관 한도를 초과할 것으로 예상되면 기존 스트리밍 경로를 사용한다.
+
+이미지와 비디오 작업 모두 다음 명령으로 취소한다.
+
+```bash
+curl -fsS -X POST "$JOB_URL/cancel"
+```
+
+대기 작업은 즉시 취소한다. 진행 중인 이미지의 GPU 연산은 마친 후 결과를 버리고 다음 이미지는 처리하지 않는다.
+비디오는 실행 중인 추적기에 중단을 요청한다. 이미 종료한 작업은 취소해도 상태가 바뀌지 않는다.
+`DELETE`는 종료한 작업만 삭제하며 실행 중에 요청하면 `409`가 반환된다. 작업을 삭제해도 비디오 세션은 유지된다.
+
+### 보관과 용량
+
+작업 ID는 현재 프로세스에서만 유효하다. 재시작하면 사라진다. 기본값은 **동시에 보관할 작업 8개, 작업당 결과 64 MiB,
+종료 시점부터 15분**이다. 종료 후 `expires_at`은 UTC 시각으로 표시한다.
+슬롯이 가득 차면 제출 시 `429`를 반환한다. 기존 작업을 정리하거나 만료를 기다린다.
+서버가 준비되지 않았으면 `503`, 결과 크기를 초과하면 작업 오류 `result_too_large`를 반환한다.
+[환경 변수 설정](CONTAINER.md#비동기-작업-한도)을 참고한다.
 
 ## 이미지 API (`image` 또는 `all` profile)
 
@@ -424,12 +562,12 @@ finally:
     requests.delete(f"{base_url}/v1/videos/sessions/{session_id}", timeout=30)
 ```
 
-For a standalone video check, use a free GPU and mount the current folder read-only.
-The CLI writes NDJSON to stdout and diagnostics to stderr.
+실행 중인 API를 거치지 않고 비디오 CLI를 단독으로 검사할 때만 아래 예제를 사용한다.
+이 일회성 컨테이너는 별도 GPU를 사용해 현재 폴더의 비디오를 읽고 NDJSON을 표준 출력에 쓴다.
 
 ```bash
 docker run --rm --gpus device=0 --network none \
-  --mount "type=bind,src=$PWD,dst=/data,readonly" \
-  --entrypoint python sam3-api:3.1 -m sam3_api.cli video track /data/clip.mp4 \
+  --mount "type=bind,src=$PWD,dst=/work,readonly" \
+  --entrypoint python sam3-api:3.1 -m sam3_api.cli video track /work/clip.mp4 \
   --frame 0 --text "person" --direction both > tracked.ndjson
 ```

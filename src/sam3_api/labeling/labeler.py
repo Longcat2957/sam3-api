@@ -1,4 +1,4 @@
-"""Workspace-bounded labeling and annotation export for the GPU worker."""
+"""Client-side image selection, review and annotation export."""
 
 from __future__ import annotations
 
@@ -50,18 +50,18 @@ class Labeler:
     """Run inference inside one workspace and return compact artifact references."""
 
     def __init__(self, workspace: Path, client: ImageBackend) -> None:
-        """Keep the workspace fixed by the operator, independently of the MCP caller."""
+        """Keep local files scoped to the project that started this client."""
         self.root = workspace.resolve()
         self.client = client
         self.out = self.root / "sam3-output"
 
     def _source(self, name: str, *, folder: bool = False) -> Path:
         if not self.root.is_dir():
-            raise ValueError("Mount a dataset at /data to use file tools")
+            raise ValueError("The client project directory is unavailable")
         relative = Path(name)
         if relative.is_absolute() or any(p.startswith(".") for p in relative.parts):
             raise ValueError(
-                "Use a relative path inside SAM3_WORKSPACE without hidden folders or .."
+                "Use a relative path inside the client project without hidden folders or .."
             )
         path = self.root / relative
         if path.resolve() != path or path.is_relative_to(self.out):

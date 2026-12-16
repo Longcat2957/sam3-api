@@ -114,10 +114,9 @@ RUN python -m sam3_api.cli doctor \
     --model-directory /app/models > /dev/null \
     && chmod 0555 /app/models \
     && chmod 1777 /tmp/sam3-api \
-    && python -c "import sam3_api.main; import sam3_api.labeling.server"
+    && python -c "import sam3_api.main; import sam3_api.labeling.cli"
 
-# Bind the host dataset here. A host UID may run the worker for write access.
-ENV SAM3_WORKSPACE=/data PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api
+ENV PYTORCH_KERNEL_CACHE_PATH=/tmp/sam3-api
 
 USER sam3:sam3
 

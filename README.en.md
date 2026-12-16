@@ -1,39 +1,26 @@
 # SAM 3 API
 
-[한국어](README.md) · [Codex](#label-images-with-codex) · [CLI](#label-images-from-the-terminal) · [REST API](#send-one-image-to-the-rest-api) · [Build](#build-the-docker-image)
+[한국어](README.md) · [Codex](#label-images-with-codex) · [CLI](#label-images-from-the-terminal) · [REST API](#send-one-image-to-the-rest-api) · [Async jobs](#asynchronous-inference) · [Build](#build-the-docker-image)
 
-Give **SAM 3.1** a folder of images and the names of the objects you want to find.
-Preview the masks over the original images, correct individual objects, and export
-annotations in **COCO or YOLO** format.
+**Run SAM 3.1 once and use it from multiple projects.** The GPU server accepts
+uploaded images and prompts and returns boxes, scores, and masks. Each project
+handles file selection, review, and COCO or YOLO export locally.
 
-This walkthrough labels people and cars in `images/`. Review five images first,
-then process the entire folder with the same settings. You can ask Codex to run
-the workflow or use the [six labeling tools](#label-images-from-the-terminal) from the terminal.
+One Docker image, `sam3-api:3.1`, runs both the GPU service and the labeling client.
+No Python installation or separate skill files are needed on the host.
 
 ## Start the container
 
-You need Docker with access to an NVIDIA GPU and a local copy of `sam3-api:3.1`.
-If you don't have the image, [build it first](#build-the-docker-image). The image
-includes the weights, so you can run it without installing Python or signing in to Hugging Face.
+The examples use Docker Engine on Linux. The server needs access to an NVIDIA GPU.
+If the image is missing, [build it first](#build-the-docker-image). It includes
+the weights, so the service can run without a Hugging Face login.
 
-The examples use Linux or WSL. Start in **the parent directory of `images/`**.
-
-```text
-dataset/
-└── images/
-    ├── 01.jpg
-    ├── 02.jpg
-    └── ...
-```
-
-Replace `/path/to/dataset` with your dataset directory. Change `device=0` to select
-a different GPU. The service has no authentication, so bind the port to localhost.
+Run this command from any directory. **The server needs no dataset mount.**
+Select your GPU with `device=0`. The service has no authentication, so bind the port to localhost.
 
 ```bash
-cd /path/to/dataset
-docker run -d --rm --name sam3-api --pull=never --gpus device=0 \
-  --user "$(id -u):$(id -g)" -p 127.0.0.1:8000:8000 \
-  --mount "type=bind,src=$PWD,dst=/data" sam3-api:3.1
+docker run -d --name sam3-api --pull=never --restart unless-stopped \
+  --gpus device=0 -p 127.0.0.1:8000:8000 sam3-api:3.1
 ```
 
 Wait for **HTTP 200**. If the connection fails during startup or you get `503`,
@@ -43,26 +30,40 @@ give the model time to load and run the check again.
 curl -i http://127.0.0.1:8000/health/ready
 ```
 
-Every MCP client shares the same mount. The container sees `dataset/` as `/data`,
-so `images/01.jpg` refers to `dataset/images/01.jpg` even if you open another
-project in Codex. If files are missing, [check the mount and write permissions](docs/AGENT_LABELING.md#데이터셋과-경로-확인).
+You can now [use REST directly](#send-one-image-to-the-rest-api). To run the
+server on a separate GPU machine, see [remote setup](docs/AGENT_LABELING.md#원격-서버-연결).
 
 ## Label images with Codex
 
-### 1. Connect to the MCP server
+### 1. Register the MCP client once
 
-Register the URL once per Codex user on the machine running Docker.
+Run this on the computer where you use Codex. If you previously registered
+`sam3` with an HTTP URL, remove that registration first with `codex mcp remove sam3`.
 
 ```bash
-codex mcp add sam3 --url http://127.0.0.1:8000/mcp
+codex mcp add sam3 -- docker run --rm -i --network host --no-healthcheck \
+  --user "$(id -u):$(id -g)" -v .:/work -w /work \
+  --entrypoint sam3-label sam3-api:3.1 mcp
 codex mcp get sam3
 ```
 
-Check for `enabled: true` and the URL above, then **open a new Codex session**.
-The server provides workflow instructions on connection and input examples for
-each tool. No separate skill installation or MCP login is required. Other MCP
-clients can use **Streamable HTTP** with the same URL. For a model that supports
-function calling, see [how to retrieve the tool definitions](docs/AGENT_LABELING.md#함수-호출을-지원하는-모델-연결).
+Check for `enabled: true` and `transport: stdio`. **Start a new Codex session in
+the project you want to label.** Codex launches a client container that mounts
+its working directory (`.`) at `/work`. The model stays on the GPU server. Keep
+the same server and Codex configuration when switching projects.
+
+For this example, use `images/01.jpg` as a file path or `images` as the folder.
+
+```text
+project/
+└── images/
+    ├── 01.jpg
+    ├── 02.jpg
+    └── ...
+```
+
+The client supplies instructions and tool examples, reads files, and uploads
+images on demand. See [other model hosts and HTTP MCP](docs/AGENT_LABELING.md#다른-모델-연결).
 
 ### 2. Review five images
 
@@ -80,12 +81,12 @@ If your client cannot display images, open `sam3-output/im-*.jpg` on the host.
 > Export the full batch to COCO. Report the output directory, image and object
 > counts, and the number of failures. If any files failed, give me the path to the batch report.
 
-The service reuses results when the input files and settings match.
+The client reuses local results when the input files and settings match.
 If you only need bounding boxes, ask for **YOLO Detection** instead of COCO.
 
 ## Find the output files
 
-All results stay in `dataset/sam3-output/` on the host. The original images stay
+All results stay in `sam3-output/` in your project. The original images stay
 in place and are never copied or modified by the labeling tools.
 
 | Result | Path under `sam3-output/` |
@@ -103,7 +104,16 @@ parts, export to COCO. The YOLO Segmentation exporter accepts only a single poly
 
 ## Label images from the terminal
 
-Use `sam3-label` inside the running container to call the same six MCP tools.
+To run the same tools without Codex, define this function in your shell.
+It uses the directory where you run each command.
+
+```bash
+sam3_label() {
+  docker run --rm --network host --no-healthcheck \
+    --user "$(id -u):$(id -g)" -v .:/work -w /work \
+    --entrypoint sam3-label sam3-api:3.1 "$@"
+}
+```
 
 | MCP tool | CLI command | What it does |
 | --- | --- | --- |
@@ -117,36 +127,36 @@ Use `sam3-label` inside the running container to call the same six MCP tools.
 Check the folder and process up to five images. Use English class names.
 
 ```bash
-docker exec sam3-api sam3-label status '{"folder":"images"}'
-docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":5}'
+sam3_label status '{"folder":"images"}'
+sam3_label batch '{"folder":"images","labels":["person","car"],"limit":5}'
 ```
 
 Find `sample[0].result` in the second response. Replace `IM_ID` below with the
 **full ID starting with `im-`**.
 
 ```bash
-docker exec sam3-api sam3-label visualize '{"result":"IM_ID"}'
+sam3_label visualize '{"result":"IM_ID"}'
 ```
 
 Open the JPEG at the returned `preview` path. To **process the whole folder**,
 set `limit` to `0` or omit it.
 
 ```bash
-docker exec sam3-api sam3-label batch '{"folder":"images","labels":["person","car"],"limit":0}'
+sam3_label batch '{"folder":"images","labels":["person","car"],"limit":0}'
 ```
 
 Replace `BATCH_ID` with the **full ID starting with `batch-`** from the top-level
 `result` of this last response. The export command returns the output path in `directory`.
 
 ```bash
-docker exec sam3-api sam3-label export '{"result":"BATCH_ID","format":"coco"}'
+sam3_label export '{"result":"BATCH_ID","format":"coco"}'
 ```
 
 [Correct an object](docs/AGENT_LABELING.md#한-객체-보정) · [Include edits and choose a YOLO format](docs/AGENT_LABELING.md#전체-실행과-내보내기)
 
 ## Send one image to the REST API
 
-You can upload an image and a prompt directly to the same server. Run this example from `dataset/`.
+You can upload an image and a prompt directly to the same server. Run this from a project containing `images/01.jpg`.
 
 ```bash
 curl -fsS http://127.0.0.1:8000/v1/images/segmentations \
@@ -155,21 +165,37 @@ curl -fsS http://127.0.0.1:8000/v1/images/segmentations \
 ```
 
 The response lists scores, boxes, and RLE masks in `items[0].candidates`.
-This request writes no files to `sam3-output/`. You can omit `--mount` for
-REST-only use. To enable video tracking alongside image labeling, add
+Add `-o result.json` to the curl command to save the response locally.
+To enable video tracking alongside image labeling, add
 `-e SAM3_SERVICE_MODE=all` before the image name in the Docker command.
 
 [Swagger UI](http://127.0.0.1:8000/docs) · [Image and video API examples](docs/API_USAGE.md)
 
-## Stop the service or switch datasets
+## Asynchronous inference
+
+Submit single images, image batches, or video propagation as background jobs.
+Insert `async/` after `/v1/` in the corresponding POST path and use the same inputs.
+Once the upload and request validation finish, the server returns HTTP `202` and a `job_id`.
+Use the `Location` response header to poll the job at `/v1/jobs/{job_id}`.
 
 ```bash
-docker stop sam3-api
+curl -fsS http://127.0.0.1:8000/v1/async/images/segmentations \
+  -F 'image=@images/01.jpg;type=image/jpeg' \
+  -F 'request_json={"mode":"concept","text":"person"}'
+curl -fsS http://127.0.0.1:8000/v1/jobs/JOB_ID
+curl -fsS http://127.0.0.1:8000/v1/jobs/JOB_ID/result
 ```
 
-With `--rm`, Docker removes the container when it stops. The images and outputs
-remain on the host. To switch datasets, [start the container](#start-the-container)
-from the new directory. If the URL stays the same, Codex can reuse the existing registration.
+Replace `JOB_ID` with the returned ID. Fetch the result when the status is `succeeded`.
+After saving it, free the slot with `DELETE /v1/jobs/{job_id}`. By default the server holds
+eight jobs including finished jobs. Results expire 15 minutes after completion or on restart.
+
+[Batch and video examples, polling, cancellation, and download](docs/API_USAGE.md#비동기-추론-작업)
+
+## Stop and restart the server
+
+Use `docker stop sam3-api` and `docker start sam3-api`. Restarting clears GPU sessions.
+Each project's `sam3-output/` directory remains available on the client.
 
 ## Build the Docker image
 
@@ -185,6 +211,6 @@ uvx hf download facebook/sam3.1 sam3.1_multiplex.pt \
 docker build -t sam3-api:3.1 .
 ```
 
-The image includes the weights and tokenizer. [Start it from your dataset directory](#start-the-container).
+The image includes the weights and tokenizer. [Start the inference service](#start-the-container).
 
 [Docker Compose and operations](docs/CONTAINER.md) · [Development checks](docs/CONTAINER.md#개발용-검사) · [Model architecture](docs/MODEL_ARCHITECTURE.md) · [Model files and hashes](models.lock.json) · [SAM License](huggingface_facebook_sam3/LICENSE)
